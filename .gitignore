@@ -1,0 +1,4 @@
+*.o
+/headunit-server
+*.pem
+*.key
