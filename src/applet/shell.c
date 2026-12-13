@@ -1,0 +1,637 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
+ */
+
+#include "shell.h"
+#include "music.h"
+#include "notifications.h"
+
+#include <glib.h>
+
+#define COLOR_BG 0x0c1116
+#define COLOR_CARD 0x1b242e
+#define COLOR_BUTTON 0x293540
+#define COLOR_TEXT 0xf2f5f8
+#define COLOR_DIM 0xb5c6d5
+#define COLOR_ACCENT 0x94defb
+
+#define LIGHT_BG 0xe8eef3
+#define LIGHT_CARD 0xffffff
+#define LIGHT_BUTTON 0xdce6ef
+#define LIGHT_TEXT 0x172536
+#define LIGHT_DIM 0x4e6377
+#define LIGHT_ACCENT 0x12649b
+
+typedef enum {
+    PAGE_HOME,
+    PAGE_MEDIA,
+    PAGE_NAVIGATION,
+    PAGE_SETTINGS,
+    PAGE_MAP_ONLY
+} shell_page;
+
+typedef enum {
+    ACTION_HOME,
+    ACTION_MEDIA,
+    ACTION_NAVIGATION,
+    ACTION_SETTINGS,
+    ACTION_PREVIOUS,
+    ACTION_PLAY,
+    ACTION_NEXT,
+    ACTION_THEME,
+    ACTION_PRIVACY
+} shell_action;
+
+typedef struct {
+    int x;
+    int y;
+    int w;
+    int h;
+    const char *label;
+    shell_action action;
+} shell_button;
+
+typedef struct {
+    shell_page page;
+    gboolean light;
+    Music *music;
+    MusicInfo info;
+    Notifications *notifications;
+    NotificationInfo note;
+    gboolean hidden;
+    int focus;
+    int pressed;
+    char status[48];
+} shell_state;
+
+struct shell {
+    GMutex lock;
+    shell_state state;
+};
+
+static const shell_button dock[] = {
+    { 24, 644, 155, 60, "Home", ACTION_HOME },
+    { 195, 644, 155, 60, "Media", ACTION_MEDIA },
+    { 366, 644, 190, 60, "Navigation", ACTION_NAVIGATION },
+    { 572, 644, 155, 60, "Settings", ACTION_SETTINGS }
+};
+
+static const shell_button home_buttons[] = {
+    { 884, 270, 104, 70, NULL, ACTION_PREVIOUS },
+    { 1004, 270, 112, 70, NULL, ACTION_PLAY },
+    { 1132, 270, 104, 70, NULL, ACTION_NEXT }
+};
+
+static const shell_button media_buttons[] = {
+    { 540, 390, 180, 84, NULL, ACTION_PREVIOUS },
+    { 740, 390, 180, 84, NULL, ACTION_PLAY },
+    { 940, 390, 180, 84, NULL, ACTION_NEXT }
+};
+
+static const shell_button settings_buttons[] = {
+    { 64, 210, 330, 86, "Light theme", ACTION_THEME },
+    { 416, 210, 330, 86, "Hide message text", ACTION_PRIVACY }
+};
+
+static int
+page_buttons(shell_page page, const shell_button **buttons)
+{
+    switch (page) {
+    case PAGE_HOME:
+        *buttons = home_buttons;
+        return G_N_ELEMENTS(home_buttons);
+    case PAGE_MEDIA:
+        *buttons = media_buttons;
+        return G_N_ELEMENTS(media_buttons);
+    case PAGE_SETTINGS:
+        *buttons = settings_buttons;
+        return G_N_ELEMENTS(settings_buttons);
+    default:
+        *buttons = NULL;
+        return 0;
+    }
+}
+
+static const shell_button *
+get_button(shell_page page, int index)
+{
+    const shell_button *buttons;
+    int count = page_buttons(page, &buttons);
+
+    if (index < 0)
+        return NULL;
+    if (index < (int)G_N_ELEMENTS(dock))
+        return &dock[index];
+
+    index -= G_N_ELEMENTS(dock);
+    return index < count ? &buttons[index] : NULL;
+}
+
+static int
+button_count(shell_page page)
+{
+    const shell_button *buttons;
+    return G_N_ELEMENTS(dock) + page_buttons(page, &buttons);
+}
+
+static int
+hit_button(shell_page page, int x, int y)
+{
+    for (int i = 0; i < button_count(page); i++) {
+        const shell_button *button = get_button(page, i);
+        if (x >= button->x && x < button->x + button->w &&
+            y >= button->y && y < button->y + button->h)
+            return i;
+    }
+
+    return -1;
+}
+
+static void
+activate(shell_state *state, int index)
+{
+    const shell_button *button = get_button(state->page, index);
+    if (!button)
+        return;
+
+    switch (button->action) {
+    case ACTION_HOME:
+        state->page = state->page == PAGE_HOME ? PAGE_MAP_ONLY : PAGE_HOME;
+        state->focus = 0;
+        break;
+    case ACTION_MEDIA:
+        state->page = PAGE_MEDIA;
+        break;
+    case ACTION_NAVIGATION:
+        state->page = PAGE_NAVIGATION;
+        break;
+    case ACTION_SETTINGS:
+        state->page = PAGE_SETTINGS;
+        break;
+    case ACTION_PREVIOUS:
+        music_command(state->music, "Previous");
+        break;
+    case ACTION_PLAY:
+        music_command(state->music, "PlayPause");
+        break;
+    case ACTION_NEXT:
+        music_command(state->music, "Next");
+        break;
+    case ACTION_PRIVACY:
+        state->hidden = !state->hidden;
+        break;
+    case ACTION_THEME:
+        state->light = !state->light;
+        break;
+    }
+}
+
+Shell *
+shell_new(void)
+{
+    Shell *shell = g_new0(Shell, 1);
+    g_mutex_init(&shell->lock);
+    shell->state.music = music_new();
+    shell->state.notifications = notifications_new();
+    shell->state.pressed = -1;
+    shell_set_status(shell, "LOCAL PREVIEW");
+    return shell;
+}
+
+void
+shell_free(Shell *shell)
+{
+    if (!shell)
+        return;
+
+    notifications_free(shell->state.notifications);
+    music_free(shell->state.music);
+    g_mutex_clear(&shell->lock);
+    g_free(shell);
+}
+
+void
+shell_set_status(Shell *shell, const char *status)
+{
+    g_mutex_lock(&shell->lock);
+    g_strlcpy(shell->state.status, status, sizeof shell->state.status);
+    g_mutex_unlock(&shell->lock);
+}
+
+void
+shell_touch(Shell *shell, headunit_touch_action action, int x, int y)
+{
+    g_mutex_lock(&shell->lock);
+    shell_state *state = &shell->state;
+    int hit = hit_button(state->page, x, y);
+
+    if (action == HEADUNIT_TOUCH_DOWN) {
+        state->pressed = hit;
+        if (hit >= 0)
+            state->focus = hit;
+    } else if (action == HEADUNIT_TOUCH_UP) {
+        if (hit >= 0 && hit == state->pressed)
+            activate(state, hit);
+        state->pressed = -1;
+    }
+
+    g_mutex_unlock(&shell->lock);
+}
+
+void
+shell_key(Shell *shell, uint32_t keycode, int down)
+{
+    if (!down)
+        return;
+
+    g_mutex_lock(&shell->lock);
+    shell_state *state = &shell->state;
+    int count = button_count(state->page);
+
+    switch (keycode) {
+    case 85:
+        music_command(state->music, "PlayPause");
+        break;
+    case 87:
+        music_command(state->music, "Next");
+        break;
+    case 88:
+        music_command(state->music, "Previous");
+        break;
+    case 126:
+        music_command(state->music, "Play");
+        break;
+    case 127:
+        music_command(state->music, "Pause");
+        break;
+    case 3: /* Home */
+        activate(state, 0);
+        break;
+    case 4: /* Back */
+        state->page = PAGE_HOME;
+        state->focus = 0;
+        break;
+    case 19: /* Up */
+    case 21: /* Left */
+        state->focus = (state->focus + count - 1) % count;
+        break;
+    case 20: /* Down */
+    case 22: /* Right */
+        state->focus = (state->focus + 1) % count;
+        break;
+    case 23: /* D-pad center */
+    case 62: /* Space */
+    case 66: /* Enter */
+        activate(state, state->focus);
+        break;
+    }
+
+    state->pressed = -1;
+    g_mutex_unlock(&shell->lock);
+}
+
+static void
+set_color(cairo_t *cr, unsigned color)
+{
+    cairo_set_source_rgb(cr, ((color >> 16) & 255) / 255.0,
+                         ((color >> 8) & 255) / 255.0,
+                         (color & 255) / 255.0);
+}
+
+static void
+rounded_path(cairo_t *cr, double x, double y, double w, double h, double r)
+{
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - r, y + r, r, -G_PI / 2, 0);
+    cairo_arc(cr, x + w - r, y + h - r, r, 0, G_PI / 2);
+    cairo_arc(cr, x + r, y + h - r, r, G_PI / 2, G_PI);
+    cairo_arc(cr, x + r, y + r, r, G_PI, G_PI * 1.5);
+    cairo_close_path(cr);
+}
+
+static void
+rounded_rect(cairo_t *cr, double x, double y, double w, double h,
+             double r, unsigned color)
+{
+    rounded_path(cr, x, y, w, h, r);
+    set_color(cr, color);
+    cairo_fill(cr);
+}
+
+static void
+text(cairo_t *cr, double x, double y, double size, unsigned color,
+     const char *label, gboolean bold)
+{
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL,
+                           bold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, size);
+    set_color(cr, color);
+    cairo_move_to(cr, x, y);
+    cairo_show_text(cr, label);
+}
+
+static void
+center_text(cairo_t *cr, double x, double y, double size, unsigned color,
+            const char *label)
+{
+    cairo_text_extents_t extents;
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, size);
+    cairo_text_extents(cr, label, &extents);
+    text(cr, x - extents.x_bearing - extents.width / 2,
+         y - extents.y_bearing - extents.height / 2, size, color, label, FALSE);
+}
+
+static void
+draw_map(cairo_t *cr, const shell_state *state, int x, int y, int w, int h)
+{
+    unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
+    unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
+    unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
+    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    int cx = x + w / 2;
+    int cy = y + h / 2;
+
+    cairo_save(cr);
+    rounded_path(cr, x, y, w, h, 32);
+    cairo_clip(cr);
+    set_color(cr, state->light ? 0xdce9ea : 0x172830);
+    cairo_paint(cr);
+    cairo_translate(cr, cx, cy);
+    cairo_rotate(cr, -0.32);
+    rounded_rect(cr, -380, -240, 200, 150, 22, state->light ? 0xb7ddcc : 0x1c3a36);
+    rounded_rect(cr, 100, 64, 270, 210, 22, state->light ? 0xb7ddcc : 0x1c3a36);
+    set_color(cr, state->light ? 0xf5f9fa : 0x2b3c46);
+    cairo_set_line_width(cr, 5);
+    for (int i = -800; i <= 800; i += 80) {
+        cairo_move_to(cr, i, -640);
+        cairo_line_to(cr, i, 640);
+        cairo_move_to(cr, -800, i);
+        cairo_line_to(cr, 800, i);
+    }
+    cairo_stroke(cr);
+    set_color(cr, state->light ? 0x91cee9 : 0x16455e);
+    cairo_set_line_width(cr, 64);
+    cairo_move_to(cr, 540, -650);
+    cairo_curve_to(cr, 460, 80, -120, -320, -320, 650);
+    cairo_stroke(cr);
+    set_color(cr, state->light ? 0xffffff : 0x465662);
+    cairo_set_line_width(cr, 14);
+    cairo_move_to(cr, -800, -320);
+    cairo_curve_to(cr, -30, -320, -320, 160, 180, 160);
+    cairo_line_to(cr, 800, 160);
+    cairo_move_to(cr, 160, -640);
+    cairo_line_to(cr, 160, 640);
+    cairo_stroke(cr);
+    cairo_restore(cr);
+
+    rounded_rect(cr, cx - 164, cy - 98, 328, 196, 36, card);
+    set_color(cr, accent);
+    cairo_move_to(cr, cx + 24, cy - 70);
+    cairo_line_to(cr, cx + 4, cy - 16);
+    cairo_line_to(cr, cx - 4, cy - 42);
+    cairo_line_to(cr, cx - 30, cy - 50);
+    cairo_close_path(cr);
+    cairo_fill(cr);
+    center_text(cr, cx, cy + 19, 31, fg, "Navigation");
+    center_text(cr, cx, cy + 60, 20, dim, "Map not connected");
+}
+
+static void
+media_label(cairo_t *cr, int x, int y, int size, unsigned color,
+            const char *label, gboolean bold)
+{
+    cairo_save(cr);
+    cairo_rectangle(cr, x, y - size, 1240 - x, size * 1.35);
+    cairo_clip(cr);
+    text(cr, x, y, size, color, label, bold);
+    cairo_restore(cr);
+}
+
+static void
+draw_cover(cairo_t *cr, cairo_surface_t *art, double x, double y, double size)
+{
+    int w = cairo_image_surface_get_width(art);
+    int h = cairo_image_surface_get_height(art);
+    double scale = size / MIN(w, h);
+
+    cairo_save(cr);
+    rounded_path(cr, x, y, size, size, size * 0.10);
+    cairo_clip(cr);
+    cairo_translate(cr, x + size / 2, y + size / 2);
+    cairo_scale(cr, scale, scale);
+    cairo_set_source_surface(cr, art, -w / 2.0, -h / 2.0);
+    cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_PAD);
+    cairo_paint(cr);
+    cairo_restore(cr);
+}
+
+static void
+draw_home(cairo_t *cr, const shell_state *state)
+{
+    unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
+    unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
+    unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
+    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+
+    draw_map(cr, state, 16, 16, 832, 608);
+    rounded_rect(cr, 864, 16, 400, 360, 32, card);
+    text(cr, 888, 60, 24, accent, "Music", TRUE);
+    int label_x = state->info.art ? 1012 : 888;
+    if (state->info.art)
+        draw_cover(cr, state->info.art, 888, 88, 108);
+
+    media_label(cr, label_x, 132, state->info.art ? 26 : 34, fg, state->info.title, TRUE);
+    media_label(cr, label_x, 184, state->info.art ? 22 : 26, accent, state->info.artist, FALSE);
+    media_label(cr, 888, 226, 20, dim, state->info.status, FALSE);
+    rounded_rect(cr, 864, 392, 400, 232, 32, card);
+    const NotificationInfo *notes = &state->note;
+    text(cr, 888, 429, 22, accent, "Notifications", TRUE);
+    if (!notes->count)
+        text(cr, 888, 508, 24, dim, "No new notifications", FALSE);
+
+    for (guint i = 0; i < notes->count; i++) {
+        const NotificationItem *item = &notes->items[i];
+        int y = 440 + 58 * i;
+        gboolean active = i == notes->highlight;
+        if (active)
+            rounded_rect(cr, 876, y, 376, 56, 16, state->light ? LIGHT_BUTTON : COLOR_BUTTON);
+
+        const char *app = *item->app ? item->app : "Notification";
+        g_autofree char *heading = state->hidden || !*item->title ? g_strdup(app) :
+                                   g_strdup_printf("%s  ·  %s", app, item->title);
+        media_label(cr, 890, y + 22, 18, active ? accent : fg, heading, TRUE);
+        media_label(cr, 890, y + 45, 18, dim, state->hidden ? "Message hidden" : item->body, FALSE);
+    }
+}
+
+static void
+draw_media(cairo_t *cr, const shell_state *state)
+{
+    unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
+    unsigned button = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
+    unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
+    unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
+    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+
+    rounded_rect(cr, 16, 16, 1248, 608, 32, card);
+    text(cr, 64, 90, 38, fg, "Media", TRUE);
+    rounded_rect(cr, 64, 160, 400, 400, 24, button);
+    if (state->info.art)
+        draw_cover(cr, state->info.art, 64, 160, 400);
+    else
+        center_text(cr, 264, 360, 38, accent, state->info.playing ? "Playing" : "Music");
+
+    media_label(cr, 540, 226, 48, fg, state->info.title, TRUE);
+    media_label(cr, 540, 286, 28, dim, state->info.artist, FALSE);
+    media_label(cr, 540, 334, 24, dim, state->info.status, FALSE);
+}
+
+static void
+draw_settings(cairo_t *cr, const shell_state *state)
+{
+    unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
+    unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
+    unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
+
+    rounded_rect(cr, 16, 16, 1248, 608, 32, card);
+    text(cr, 64, 90, 38, fg, "Settings", TRUE);
+    text(cr, 64, 158, 26, dim, "Display and privacy", FALSE);
+}
+
+static void
+transport(cairo_t *cr, shell_action action, gboolean playing)
+{
+    if (action == ACTION_PLAY) {
+        if (playing) {
+            rounded_path(cr, -13, -16, 9, 32, 3);
+            rounded_path(cr, 4, -16, 9, 32, 3);
+        } else {
+            cairo_move_to(cr, -10, -17);
+            cairo_line_to(cr, 17, 0);
+            cairo_line_to(cr, -10, 17);
+            cairo_close_path(cr);
+        }
+        cairo_fill(cr);
+    } else {
+        int d = action == ACTION_NEXT ? 1 : -1;
+        cairo_set_line_width(cr, 5);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+        cairo_move_to(cr, -6 * d, -13);
+        cairo_line_to(cr, 7 * d, 0);
+        cairo_line_to(cr, -6 * d, 13);
+        cairo_stroke(cr);
+    }
+}
+
+static void
+draw_button(cairo_t *cr, const shell_state *state, int index)
+{
+    const shell_button *b = get_button(state->page, index);
+    unsigned fill = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
+    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
+    gboolean selected = index == (state->page == PAGE_MAP_ONLY ? 0 : (int)state->page);
+    gboolean control = b->action >= ACTION_PREVIOUS && b->action <= ACTION_NEXT;
+    gboolean primary = selected || b->action == ACTION_PLAY;
+    int radius = b->h / 2;
+
+    if (primary || index == state->pressed) {
+        fill = accent;
+        fg = state->light ? LIGHT_CARD : COLOR_BG;
+    }
+    if (index == state->pressed)
+        fill = state->light ? 0x28445d : 0xe0f6ff;
+    if (index == state->focus && !selected)
+        rounded_rect(cr, b->x - 4, b->y - 4, b->w + 8, b->h + 8, radius + 4,
+                     primary ? (state->light ? LIGHT_TEXT : COLOR_TEXT) : accent);
+    rounded_rect(cr, b->x, b->y, b->w, b->h, radius, fill);
+    cairo_save(cr);
+    cairo_translate(cr, b->x + b->w / 2, b->y + b->h / 2);
+    set_color(cr, fg);
+    if (control) {
+        transport(cr, b->action, state->info.playing);
+    } else {
+        const char *label = b->label;
+        if (b->action == ACTION_THEME && state->light)
+            label = "Dark theme";
+        if (b->action == ACTION_PRIVACY && state->hidden)
+            label = "Show message text";
+        center_text(cr, 0, 0, 22, fg, label);
+    }
+    cairo_restore(cr);
+}
+
+static void
+draw_banner(cairo_t *cr, const shell_state *state)
+{
+    const NotificationItem *note = &state->note.current;
+    unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
+    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
+    unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
+
+    cairo_save(cr);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.23);
+    rounded_path(cr, 48, 45, 680, 142, 28);
+    cairo_fill(cr);
+    rounded_rect(cr, 48, 38, 680, 142, 28, card);
+    rounded_rect(cr, 66, 62, 6, 94, 3, accent);
+    cairo_rectangle(cr, 86, 40, 615, 138);
+    cairo_clip(cr);
+    text(cr, 90, 76, 19, accent, *note->app ? note->app : "Notification", TRUE);
+    text(cr, 90, 118, 27, fg, state->hidden ? "New notification" : note->title, TRUE);
+    text(cr, 90, 154, 22, dim, state->hidden ? "Message hidden" : note->body, FALSE);
+    cairo_restore(cr);
+}
+
+void
+shell_render(Shell *shell, cairo_surface_t *surface)
+{
+    g_mutex_lock(&shell->lock);
+    shell_state state = shell->state;
+    g_mutex_unlock(&shell->lock);
+
+    music_snapshot(state.music, &state.info);
+    notifications_snapshot(state.notifications, &state.note);
+    cairo_t *cr = cairo_create(surface);
+    cairo_scale(cr, cairo_image_surface_get_width(surface) / (double)SHELL_WIDTH,
+                cairo_image_surface_get_height(surface) / (double)SHELL_HEIGHT);
+    set_color(cr, state.light ? LIGHT_BG : COLOR_BG);
+    cairo_paint(cr);
+
+    switch (state.page) {
+    case PAGE_HOME:
+        draw_home(cr, &state);
+        break;
+    case PAGE_MEDIA:
+        draw_media(cr, &state);
+        break;
+    case PAGE_MAP_ONLY:
+    case PAGE_NAVIGATION:
+        draw_map(cr, &state, 16, 16, 1248, 608);
+        break;
+    case PAGE_SETTINGS:
+        draw_settings(cr, &state);
+        break;
+    }
+
+    for (int i = 0; i < button_count(state.page); i++)
+        draw_button(cr, &state, i);
+
+    if (state.page != PAGE_MAP_ONLY && state.note.banner)
+        draw_banner(cr, &state);
+
+    GDateTime *now = g_date_time_new_now_local();
+    char *clock = g_date_time_format(now, "%H:%M");
+    unsigned fg = state.light ? LIGHT_TEXT : COLOR_TEXT;
+    unsigned dim = state.light ? LIGHT_DIM : COLOR_DIM;
+    text(cr, 752, 683, 21, dim, state.status, FALSE);
+    text(cr, 1142, 686, 32, fg, clock, TRUE);
+    g_free(clock);
+    g_date_time_unref(now);
+    cairo_destroy(cr);
+    cairo_surface_flush(surface);
+}

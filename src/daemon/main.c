@@ -57,6 +57,8 @@ run(Shell *shell, Preview *preview, Session *session, int bitrate)
 
     while (!stopping) {
         gint64 start = g_get_monotonic_time();
+        for (int i = 0; i < 16 && g_main_context_iteration(NULL, FALSE); i++)
+            continue;
         int rc;
         if (session && session_finished(session, &rc)) {
             result = rc == HEADUNIT_OK ? EXIT_SUCCESS : EXIT_FAILURE;
