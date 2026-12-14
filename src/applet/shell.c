@@ -4,6 +4,7 @@
  */
 
 #include "shell.h"
+#include "battery.h"
 #include "calendar.h"
 #include "music.h"
 #include "telephony.h"
@@ -88,6 +89,7 @@ typedef struct {
     gboolean tracking;
     gboolean dragging;
     Contact selected;
+    Battery *battery;
     Calendar *calendar;
     const CalendarMonth *month;
     GDate date;
@@ -437,6 +439,7 @@ shell_new(void)
     Shell *shell = g_new0(Shell, 1);
     g_mutex_init(&shell->lock);
     shell->state.telephony = telephony_new();
+    shell->state.battery = battery_new();
     shell->state.calendar = calendar_new();
     shell->state.weather = weather_new();
     shell->state.music = music_new();
@@ -454,6 +457,7 @@ shell_free(Shell *shell)
 
     notifications_free(shell->state.notifications);
     telephony_free(shell->state.telephony);
+    battery_free(shell->state.battery);
     calendar_free(shell->state.calendar);
     weather_free(shell->state.weather);
     music_free(shell->state.music);
@@ -1187,6 +1191,64 @@ transport(cairo_t *cr, shell_action action, gboolean playing)
 }
 
 static void
+draw_battery_clock(cairo_t *cr, const shell_state *state, unsigned fg)
+{
+    BatteryInfo info = battery_get_info(state->battery);
+    g_autoptr(GDateTime) now = g_date_time_new_now_local();
+    g_autofree char *clock = g_date_time_format(now, "%H:%M");
+    int baseline = info.available ? 12 : 0;
+
+    if (info.available) {
+        char percent[8];
+        g_snprintf(percent, sizeof percent, "%d%%", info.percentage);
+        center_text(cr, info.charging ? 24 : 19, -12, 18, fg, percent);
+
+        unsigned color = fg;
+        if (info.charging)
+            color = fg == COLOR_TEXT ? 0x83e6af : fg == LIGHT_TEXT ? 0x11663d : fg;
+        else if (info.percentage <= 15)
+            color = fg == COLOR_TEXT ? 0xff948c : fg == LIGHT_TEXT ? 0xaa2727 : fg;
+
+        cairo_save(cr);
+        cairo_translate(cr, info.charging ? -49 : -41, -19);
+        set_color(cr, color);
+        cairo_set_line_width(cr, 2);
+        rounded_path(cr, 0, 0, 25, 14, 3);
+        cairo_stroke(cr);
+        rounded_rect(cr, 27, 4, 3, 6, 1, color);
+        if (info.percentage)
+            rounded_rect(cr, 3, 3, MAX(1.0, 19.0 * info.percentage / 100), 8, 0.5, color);
+
+        if (info.charging) {
+            cairo_move_to(cr, 42, -3);
+            cairo_line_to(cr, 33, 8);
+            cairo_line_to(cr, 39, 8);
+            cairo_line_to(cr, 36, 17);
+            cairo_line_to(cr, 46, 5);
+            cairo_line_to(cr, 40, 5);
+            cairo_close_path(cr);
+            cairo_fill(cr);
+        }
+
+        cairo_restore(cr);
+    }
+
+    set_color(cr, fg);
+    cairo_set_line_width(cr, 1.8);
+    rounded_path(cr, -42, baseline - 8, 17, 17, 3);
+    cairo_move_to(cr, -42, baseline - 2);
+    cairo_line_to(cr, -25, baseline - 2);
+
+    for (int x = -38; x <= -29; x += 9) {
+        cairo_move_to(cr, x, baseline - 11);
+        cairo_line_to(cr, x, baseline - 5);
+    }
+
+    cairo_stroke(cr);
+    center_text(cr, 12, baseline, 21, fg, clock);
+}
+
+static void
 draw_button(cairo_t *cr, const shell_state *state, int index)
 {
     const shell_button *b = get_button(state->page, index);
@@ -1235,20 +1297,7 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
     set_color(cr, fg);
 
     if (b->action == ACTION_CALENDAR) {
-        g_autoptr(GDateTime) now = g_date_time_new_now_local();
-        g_autofree char *clock = g_date_time_format(now, "%H:%M");
-        cairo_set_line_width(cr, 2.5);
-        rounded_path(cr, -58, -12, 26, 26, 4);
-        cairo_move_to(cr, -58, -4);
-        cairo_line_to(cr, -32, -4);
-
-        for (int x = -52; x <= -38; x += 14) {
-            cairo_move_to(cr, x, -16);
-            cairo_line_to(cr, x, -9);
-        }
-
-        cairo_stroke(cr);
-        center_text(cr, 16, 0, 27, fg, clock);
+        draw_battery_clock(cr, state, fg);
     } else if (b->action >= ACTION_MONTH_PREV && b->action <= ACTION_DAY_NEXT) {
         gboolean prev = b->action == ACTION_MONTH_PREV || b->action == ACTION_DAY_PREV;
         transport(cr, prev ? ACTION_PREVIOUS : ACTION_NEXT, FALSE);
