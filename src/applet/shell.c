@@ -4,6 +4,7 @@
  */
 
 #include "shell.h"
+#include "calendar.h"
 #include "music.h"
 #include "telephony.h"
 #include "notifications.h"
@@ -35,7 +36,8 @@ typedef enum {
     PAGE_LINE,
     PAGE_RING,
     PAGE_MAP_ONLY,
-    PAGE_WEATHER
+    PAGE_WEATHER,
+    PAGE_CALENDAR
 } shell_page;
 
 typedef enum {
@@ -48,6 +50,14 @@ typedef enum {
     ACTION_NEXT,
     ACTION_THEME,
     ACTION_PRIVACY,
+    ACTION_CALENDAR,
+    ACTION_MONTH_PREV,
+    ACTION_MONTH_NEXT,
+    ACTION_DAY_PREV,
+    ACTION_DAY_NEXT,
+    ACTION_TODAY,
+    ACTION_EVENTS_PREV,
+    ACTION_EVENTS_NEXT,
     ACTION_WEATHER,
     ACTION_TELEPHONY,
     ACTION_CANCEL,
@@ -78,6 +88,11 @@ typedef struct {
     gboolean tracking;
     gboolean dragging;
     Contact selected;
+    Calendar *calendar;
+    const CalendarMonth *month;
+    GDate date;
+    int event_offset;
+    int event_count;
     Weather *weather;
     Music *music;
     MusicInfo info;
@@ -100,7 +115,25 @@ static const shell_button dock[] = {
     { 366, 644, 190, 60, "Navigation", ACTION_NAVIGATION },
     { 572, 644, 155, 60, "Settings", ACTION_SETTINGS },
     { 743, 644, 164, 60, "Telephony", ACTION_TELEPHONY },
-    { 923, 644, 190, 60, "Weather", ACTION_WEATHER }
+    { 923, 644, 190, 60, "Weather", ACTION_WEATHER },
+    { 1125, 644, 143, 60, "Calendar", ACTION_CALENDAR }
+};
+
+#define GRID_X 36
+#define GRID_Y 181
+#define CELL_W 92
+#define CELL_H 70
+#define DAY_HIT 100
+#define AGENDA_ROWS 3
+
+static const shell_button calendar_buttons[] = {
+    { 380, 46, 110, 68, "Today", ACTION_TODAY },
+    { 504, 46, 78, 68, NULL, ACTION_MONTH_PREV },
+    { 596, 46, 78, 68, NULL, ACTION_MONTH_NEXT },
+    { 1070, 46, 78, 68, NULL, ACTION_DAY_PREV },
+    { 1162, 46, 78, 68, NULL, ACTION_DAY_NEXT },
+    { 740, 528, 138, 64, "Earlier", ACTION_EVENTS_PREV },
+    { 1102, 528, 138, 64, "Later", ACTION_EVENTS_NEXT }
 };
 
 #define LIST_TOP 124
@@ -145,6 +178,9 @@ static int
 page_buttons(shell_page page, const shell_button **buttons)
 {
     switch (page) {
+    case PAGE_CALENDAR:
+        *buttons = calendar_buttons;
+        return G_N_ELEMENTS(calendar_buttons);
     case PAGE_CONFIRM:
         *buttons = confirm_buttons;
         return G_N_ELEMENTS(confirm_buttons);
@@ -250,9 +286,66 @@ contact_at(const shell_state *state, int x, int y)
     return row < (int)state->contacts.total ? FIRST_ROW + row : -1;
 }
 
+static int
+first_weekday(const GDate *date)
+{
+    GDate first = *date;
+    g_date_set_day(&first, 1);
+    return g_date_get_weekday(&first) - 1;
+}
+
+static int
+calendar_hit(const GDate *date, int x, int y)
+{
+    if (x < GRID_X || x >= GRID_X + 7 * CELL_W || y < GRID_Y || y >= GRID_Y + 6 * CELL_H)
+        return -1;
+
+    int day = (y - GRID_Y) / CELL_H * 7 + (x - GRID_X) / CELL_W - first_weekday(date) + 1;
+    int days = g_date_get_days_in_month(g_date_get_month(date), g_date_get_year(date));
+    return day >= 1 && day <= days ? DAY_HIT + day : -1;
+}
+
+static void
+move_date(shell_state *state, shell_action action)
+{
+    GDate date = state->date;
+    if (g_date_valid(&date) && g_date_get_year(&date) == 1 &&
+        g_date_get_month(&date) == G_DATE_JANUARY &&
+        (action == ACTION_MONTH_PREV || (action == ACTION_DAY_PREV && g_date_get_day(&date) == 1)))
+        return;
+
+    switch (action) {
+    case ACTION_MONTH_PREV:
+        g_date_subtract_months(&date, 1);
+        break;
+    case ACTION_MONTH_NEXT:
+        g_date_add_months(&date, 1);
+        break;
+    case ACTION_DAY_PREV:
+        g_date_subtract_days(&date, 1);
+        break;
+    case ACTION_DAY_NEXT:
+        g_date_add_days(&date, 1);
+        break;
+    default:
+        g_date_set_time_t(&date, time(NULL));
+        break;
+    }
+
+    if (g_date_get_year(&date) >= 1 && g_date_get_year(&date) <= 9998)
+        state->date = date;
+    state->event_offset = 0;
+}
+
 static void
 activate(shell_state *state, int index)
 {
+    if (state->page == PAGE_CALENDAR && index > DAY_HIT) {
+        g_date_set_day(&state->date, index - DAY_HIT);
+        state->event_offset = 0;
+        return;
+    }
+
     if (state->page == PAGE_TELEPHONY && index >= FIRST_ROW) {
         int row = index - FIRST_ROW - (int)state->contacts.offset;
         if (row < 0 || row >= CONTACT_PAGE_SIZE || !*state->contacts.rows[row].number ||
@@ -270,6 +363,24 @@ activate(shell_state *state, int index)
         return;
 
     switch (button->action) {
+    case ACTION_CALENDAR:
+        state->page = PAGE_CALENDAR;
+        move_date(state, ACTION_TODAY);
+        break;
+    case ACTION_TODAY:
+    case ACTION_MONTH_PREV:
+    case ACTION_MONTH_NEXT:
+    case ACTION_DAY_PREV:
+    case ACTION_DAY_NEXT:
+        move_date(state, button->action);
+        break;
+    case ACTION_EVENTS_PREV:
+        state->event_offset = MAX(0, state->event_offset - AGENDA_ROWS);
+        break;
+    case ACTION_EVENTS_NEXT:
+        if (state->event_offset + AGENDA_ROWS < state->event_count)
+            state->event_offset += AGENDA_ROWS;
+        break;
     case ACTION_WEATHER:
         state->page = PAGE_WEATHER;
         break;
@@ -326,6 +437,7 @@ shell_new(void)
     Shell *shell = g_new0(Shell, 1);
     g_mutex_init(&shell->lock);
     shell->state.telephony = telephony_new();
+    shell->state.calendar = calendar_new();
     shell->state.weather = weather_new();
     shell->state.music = music_new();
     shell->state.notifications = notifications_new();
@@ -342,6 +454,7 @@ shell_free(Shell *shell)
 
     notifications_free(shell->state.notifications);
     telephony_free(shell->state.telephony);
+    calendar_free(shell->state.calendar);
     weather_free(shell->state.weather);
     music_free(shell->state.music);
     g_mutex_clear(&shell->lock);
@@ -362,6 +475,8 @@ shell_touch(Shell *shell, headunit_touch_action action, int x, int y)
     g_mutex_lock(&shell->lock);
     shell_state *state = &shell->state;
     int hit = hit_button(state->page, x, y);
+    if (state->page == PAGE_CALENDAR && hit < 0)
+        hit = calendar_hit(&state->date, x, y);
 
     if (action == HEADUNIT_TOUCH_DOWN) {
         state->tracking = state->page == PAGE_TELEPHONY && in_list(x, y);
@@ -373,7 +488,7 @@ shell_touch(Shell *shell, headunit_touch_action action, int x, int y)
         }
 
         state->pressed = hit;
-        if (hit >= 0)
+        if (hit >= 0 && (state->page != PAGE_CALENDAR || hit < DAY_HIT))
             state->focus = hit;
     } else if (state->tracking && state->page == PAGE_TELEPHONY) {
         int delta = state->drag_y - y;
@@ -427,6 +542,9 @@ shell_key(Shell *shell, uint32_t keycode, int down)
     g_mutex_lock(&shell->lock);
     shell_state *state = &shell->state;
     int count = button_count(state->page);
+    if (state->page == PAGE_CALENDAR && state->event_count <= AGENDA_ROWS)
+        count -= 2;
+
     state->tracking = FALSE;
     if (state->page == PAGE_TELEPHONY && state->contacts.total &&
         (keycode == 19 || keycode == 20)) {
@@ -442,6 +560,7 @@ shell_key(Shell *shell, uint32_t keycode, int down)
         g_mutex_unlock(&shell->lock);
         return;
     }
+
     if (state->page == PAGE_TELEPHONY && state->focus >= FIRST_ROW &&
         (keycode == 21 || keycode == 22))
         state->focus = PAGE_TELEPHONY;
@@ -932,6 +1051,101 @@ draw_weather(cairo_t *cr, const shell_state *state)
 }
 
 static void
+draw_calendar(cairo_t *cr, const shell_state *state)
+{
+    const GDate *date = &state->date;
+    const CalendarMonth *month = state->month;
+    unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
+    unsigned fill = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
+    unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
+    unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
+    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    unsigned ink = state->light ? LIGHT_CARD : COLOR_BG;
+    char title[128];
+    GDate today = { 0 };
+    g_date_set_time_t(&today, time(NULL));
+
+    rounded_rect(cr, 16, 16, 684, 608, 32, card);
+    rounded_rect(cr, 716, 16, 548, 608, 32, card);
+    g_date_strftime(title, sizeof title, "%B %Y", date);
+    weather_label(cr, 48, 91, 326, 32, fg, title, TRUE);
+    g_date_strftime(title, sizeof title, "%a, %b %e", date);
+    weather_label(cr, 748, 91, 310, 29, fg, title, TRUE);
+
+    GDate weekday = { 0 };
+    g_date_set_dmy(&weekday, 1, G_DATE_JANUARY, 2024);
+    for (int i = 0; i < 7; i++) {
+        char name[48];
+        g_date_strftime(name, sizeof name, "%a", &weekday);
+        center_text(cr, GRID_X + i * CELL_W + CELL_W / 2, 153, 20, dim, name);
+        g_date_add_days(&weekday, 1);
+    }
+
+    int offset = first_weekday(date);
+    int days = g_date_get_days_in_month(g_date_get_month(date), g_date_get_year(date));
+    for (int day = 1; day <= days; day++) {
+        int cell = offset + day - 1;
+        int x = GRID_X + cell % 7 * CELL_W + CELL_W / 2;
+        int y = GRID_Y + cell / 7 * CELL_H + CELL_H / 2;
+        gboolean selected = day == g_date_get_day(date);
+        gboolean current = day == g_date_get_day(&today) &&
+                           g_date_get_month(date) == g_date_get_month(&today) &&
+                           g_date_get_year(date) == g_date_get_year(&today);
+        if (selected || state->pressed == DAY_HIT + day) {
+            rounded_rect(cr, x - 32, y - 32, 64, 64, 32, selected ? accent : fill);
+        } else if (current) {
+            set_color(cr, accent);
+            cairo_set_line_width(cr, 2);
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, x, y, 30, 0, G_PI * 2);
+            cairo_stroke(cr);
+        }
+
+        char number[8];
+        g_snprintf(number, sizeof number, "%d", day);
+        center_text(cr, x, y - 3, 24, selected ? ink : fg, number);
+        GPtrArray *events = month ? month->days[day - 1] : NULL;
+        if (events) {
+            int dots = MIN(3, events->len);
+            for (int i = 0; i < dots; i++) {
+                CalendarEvent *event = g_ptr_array_index(events, i);
+                set_color(cr, selected ? ink : event->color);
+                cairo_new_sub_path(cr);
+                cairo_arc(cr, x + (2 * i - dots + 1) * 5, y + 18, 3.7, 0, 2 * G_PI);
+                cairo_fill(cr);
+            }
+        }
+    }
+
+    if (!state->event_count) {
+        const char *message = !month ? "Loading calendars…" :
+                              *month->status ? month->status : "No events";
+        center_text(cr, 990, 340, 25, dim, message);
+        return;
+    }
+
+    GPtrArray *events = month->days[g_date_get_day(date) - 1];
+    for (int i = 0; i < AGENDA_ROWS && state->event_offset + i < state->event_count; i++) {
+        CalendarEvent *event = g_ptr_array_index(events, state->event_offset + i);
+        int y = 138 + 126 * i;
+        rounded_rect(cr, 740, y, 500, 114, 20, fill);
+        rounded_rect(cr, 756, y + 18, 5, 78, 2, event->color);
+        text(cr, 780, y + 30, 20, accent, event->time, TRUE);
+        weather_label(cr, 780, y + 65, 440, 24, fg, event->title, TRUE);
+        weather_label(cr, 780, y + 95, 440, 19, dim,
+                      *event->location ? event->location : event->source, FALSE);
+    }
+
+    if (state->event_count > AGENDA_ROWS) {
+        g_snprintf(title, sizeof title, "%d–%d of %d", state->event_offset + 1,
+                   MIN(state->event_count, state->event_offset + AGENDA_ROWS), state->event_count);
+        center_text(cr, 990, 560, 19, dim, title);
+    } else if (*month->status) {
+        center_text(cr, 990, 560, 19, dim, month->status);
+    }
+}
+
+static void
 draw_settings(cairo_t *cr, const shell_state *state)
 {
     unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
@@ -979,7 +1193,17 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
     unsigned fill = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
     unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
-    int active = state->page == PAGE_WEATHER ? (int)G_N_ELEMENTS(dock) - 1 :
+    if (b->action == ACTION_EVENTS_PREV || b->action == ACTION_EVENTS_NEXT) {
+        if (state->event_count <= AGENDA_ROWS)
+            return;
+
+        if ((b->action == ACTION_EVENTS_PREV && !state->event_offset) ||
+            (b->action == ACTION_EVENTS_NEXT && state->event_offset + AGENDA_ROWS >= state->event_count))
+            fg = state->light ? LIGHT_DIM : COLOR_DIM;
+    }
+
+    int active = state->page == PAGE_CALENDAR ? (int)G_N_ELEMENTS(dock) - 1 :
+                 state->page == PAGE_WEATHER ? (int)G_N_ELEMENTS(dock) - 2 :
                  state->page == PAGE_MAP_ONLY ? PAGE_HOME :
                  state->page >= PAGE_TELEPHONY ? PAGE_TELEPHONY : state->page;
     gboolean selected = index == active;
@@ -1010,7 +1234,25 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
     cairo_translate(cr, b->x + b->w / 2, b->y + b->h / 2);
     set_color(cr, fg);
 
-    if (b->action == ACTION_WEATHER) {
+    if (b->action == ACTION_CALENDAR) {
+        g_autoptr(GDateTime) now = g_date_time_new_now_local();
+        g_autofree char *clock = g_date_time_format(now, "%H:%M");
+        cairo_set_line_width(cr, 2.5);
+        rounded_path(cr, -58, -12, 26, 26, 4);
+        cairo_move_to(cr, -58, -4);
+        cairo_line_to(cr, -32, -4);
+
+        for (int x = -52; x <= -38; x += 14) {
+            cairo_move_to(cr, x, -16);
+            cairo_line_to(cr, x, -9);
+        }
+
+        cairo_stroke(cr);
+        center_text(cr, 16, 0, 27, fg, clock);
+    } else if (b->action >= ACTION_MONTH_PREV && b->action <= ACTION_DAY_NEXT) {
+        gboolean prev = b->action == ACTION_MONTH_PREV || b->action == ACTION_DAY_PREV;
+        transport(cr, prev ? ACTION_PREVIOUS : ACTION_NEXT, FALSE);
+    } else if (b->action == ACTION_WEATHER) {
         const WeatherInfo *w = weather_get_info(state->weather);
         weather_icon(cr, w->icon, -57, 0, 40, fg);
         center_text(cr, 23, 0, 22, fg, *w->temperature ? w->temperature : "Weather");
@@ -1103,6 +1345,15 @@ shell_render(Shell *shell, cairo_surface_t *surface)
         live->focus = PAGE_TELEPHONY;
     }
 
+    if (live->page == PAGE_CALENDAR) {
+        live->month = calendar_update(live->calendar, &live->date);
+        int index = g_date_get_day(&live->date) - 1;
+        GPtrArray *events = live->month ? live->month->days[index] : NULL;
+        live->event_count = events ? events->len : 0;
+        if (live->event_offset >= live->event_count)
+            live->event_offset = 0;
+    }
+
     shell_state state = shell->state;
     g_mutex_unlock(&shell->lock);
 
@@ -1131,6 +1382,9 @@ shell_render(Shell *shell, cairo_surface_t *surface)
     case PAGE_LINE:
         draw_telephony(cr, &state);
         break;
+    case PAGE_CALENDAR:
+        draw_calendar(cr, &state);
+        break;
     case PAGE_WEATHER:
         draw_weather(cr, &state);
         break;
@@ -1142,15 +1396,10 @@ shell_render(Shell *shell, cairo_surface_t *surface)
     for (int i = 0; i < button_count(state.page); i++)
         draw_button(cr, &state, i);
 
-    if ((state.page < PAGE_TELEPHONY || state.page == PAGE_WEATHER) && state.note.banner)
+    if ((state.page < PAGE_TELEPHONY || state.page == PAGE_WEATHER || state.page == PAGE_CALENDAR) &&
+        state.note.banner)
         draw_banner(cr, &state);
 
-    GDateTime *now = g_date_time_new_now_local();
-    char *clock = g_date_time_format(now, "%H:%M");
-    unsigned fg = state.light ? LIGHT_TEXT : COLOR_TEXT;
-    text(cr, 1142, 686, 32, fg, clock, TRUE);
-    g_free(clock);
-    g_date_time_unref(now);
     cairo_destroy(cr);
     cairo_surface_flush(surface);
 }
