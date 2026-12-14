@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Headunit Server
+Exec=headunit-server
+NoDisplay=true
+Icon=weather-few-clouds
+X-Geoclue-Reason=Show the weather near your current city on the head unit.

@@ -7,6 +7,7 @@
 #include "music.h"
 #include "telephony.h"
 #include "notifications.h"
+#include "weather.h"
 
 #include <glib.h>
 
@@ -33,7 +34,8 @@ typedef enum {
     PAGE_CONFIRM,
     PAGE_LINE,
     PAGE_RING,
-    PAGE_MAP_ONLY
+    PAGE_MAP_ONLY,
+    PAGE_WEATHER
 } shell_page;
 
 typedef enum {
@@ -46,6 +48,7 @@ typedef enum {
     ACTION_NEXT,
     ACTION_THEME,
     ACTION_PRIVACY,
+    ACTION_WEATHER,
     ACTION_TELEPHONY,
     ACTION_CANCEL,
     ACTION_DIAL,
@@ -75,6 +78,7 @@ typedef struct {
     gboolean tracking;
     gboolean dragging;
     Contact selected;
+    Weather *weather;
     Music *music;
     MusicInfo info;
     Notifications *notifications;
@@ -95,7 +99,8 @@ static const shell_button dock[] = {
     { 195, 644, 155, 60, "Media", ACTION_MEDIA },
     { 366, 644, 190, 60, "Navigation", ACTION_NAVIGATION },
     { 572, 644, 155, 60, "Settings", ACTION_SETTINGS },
-    { 743, 644, 164, 60, "Telephony", ACTION_TELEPHONY }
+    { 743, 644, 164, 60, "Telephony", ACTION_TELEPHONY },
+    { 923, 644, 190, 60, "Weather", ACTION_WEATHER }
 };
 
 #define LIST_TOP 124
@@ -265,6 +270,9 @@ activate(shell_state *state, int index)
         return;
 
     switch (button->action) {
+    case ACTION_WEATHER:
+        state->page = PAGE_WEATHER;
+        break;
     case ACTION_TELEPHONY:
         state->page = call_page(&state->call);
         break;
@@ -318,6 +326,7 @@ shell_new(void)
     Shell *shell = g_new0(Shell, 1);
     g_mutex_init(&shell->lock);
     shell->state.telephony = telephony_new();
+    shell->state.weather = weather_new();
     shell->state.music = music_new();
     shell->state.notifications = notifications_new();
     shell->state.pressed = -1;
@@ -333,6 +342,7 @@ shell_free(Shell *shell)
 
     notifications_free(shell->state.notifications);
     telephony_free(shell->state.telephony);
+    weather_free(shell->state.weather);
     music_free(shell->state.music);
     g_mutex_clear(&shell->lock);
     g_free(shell);
@@ -361,6 +371,7 @@ shell_touch(Shell *shell, headunit_touch_action action, int x, int y)
             state->drag_scroll = state->scroll;
             hit = contact_at(state, x, y);
         }
+
         state->pressed = hit;
         if (hit >= 0)
             state->focus = hit;
@@ -375,6 +386,7 @@ shell_touch(Shell *shell, headunit_touch_action action, int x, int y)
             state->focus = PAGE_TELEPHONY;
             state->scroll = CLAMP(state->drag_scroll + delta, 0, scroll_limit(state));
         }
+
         if (action == HEADUNIT_TOUCH_UP) {
             hit = contact_at(state, x, y);
             if (hit >= 0 && hit == state->pressed && !state->dragging)
@@ -402,6 +414,7 @@ shell_scroll(Shell *shell, int rows)
         state->focus = PAGE_TELEPHONY;
         state->scroll = CLAMP(state->scroll + rows * ROW_HEIGHT, 0, scroll_limit(state));
     }
+
     g_mutex_unlock(&shell->lock);
 }
 
@@ -702,6 +715,7 @@ draw_telephony(cairo_t *cr, const shell_state *state)
             int y = LIST_TOP + row * ROW_HEIGHT - state->scroll;
             if (y >= LIST_TOP + LIST_HEIGHT)
                 break;
+
             int index = FIRST_ROW + row;
             gboolean pressed = state->pressed == index;
             unsigned fill = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
@@ -709,6 +723,7 @@ draw_telephony(cairo_t *cr, const shell_state *state)
 
             if (state->focus == index)
                 rounded_rect(cr, 48, y, 1176, 92, 22, accent);
+
             rounded_rect(cr, 51, y + 3, 1170, 86, 19, pressed ? accent : fill);
             cairo_save(cr);
             cairo_rectangle(cr, 82, y + 4, 1070, 84);
@@ -723,6 +738,7 @@ draw_telephony(cairo_t *cr, const shell_state *state)
             cairo_line_to(cr, 1174, y + 56);
             cairo_stroke(cr);
         }
+
         cairo_restore(cr);
 
         int limit = scroll_limit(state);
@@ -731,6 +747,7 @@ draw_telephony(cairo_t *cr, const shell_state *state)
             double pos = (LIST_HEIGHT - height) * (double)state->scroll / limit;
             rounded_rect(cr, 1236, LIST_TOP + pos, 6, height, 3, accent);
         }
+
         return;
     }
 
@@ -762,6 +779,159 @@ draw_telephony(cairo_t *cr, const shell_state *state)
 }
 
 static void
+weather_icon(cairo_t *cr, const char *icon, double x, double y, double size, unsigned color)
+{
+    gboolean clear = strstr(icon, "clear") != NULL;
+    gboolean night = strstr(icon, "night") != NULL;
+    gboolean rain = strstr(icon, "showers") || strstr(icon, "rain");
+    gboolean snow = strstr(icon, "snow") != NULL;
+    gboolean storm = strstr(icon, "storm") != NULL;
+    gboolean fog = strstr(icon, "fog") != NULL;
+
+    cairo_save(cr);
+    cairo_translate(cr, x, y);
+    cairo_scale(cr, size / 100, size / 100);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_width(cr, 5);
+
+    if (clear || strstr(icon, "few") || !*icon) {
+        cairo_save(cr);
+        if (!clear) {
+            cairo_translate(cr, 17, -16);
+            cairo_scale(cr, 0.76, 0.76);
+        }
+
+        if (night) {
+            set_color(cr, color);
+            cairo_move_to(cr, 8, -36);
+            cairo_curve_to(cr, -51, -27, -32, 54, 25, 28);
+            cairo_line_to(cr, 36, 15);
+            cairo_curve_to(cr, -2, 27, -18, -12, 8, -36);
+            cairo_fill(cr);
+        } else {
+            set_color(cr, color == COLOR_TEXT ? 0xffcf65 : color);
+            cairo_arc(cr, 0, 0, 24, 0, 2 * G_PI);
+            cairo_fill(cr);
+            for (int i = 0; i < 8; i++) {
+                cairo_move_to(cr, 0, -34);
+                cairo_line_to(cr, 0, -43);
+                cairo_rotate(cr, G_PI / 4);
+            }
+
+            cairo_stroke(cr);
+        }
+        cairo_restore(cr);
+    }
+
+    if (!clear) {
+        set_color(cr, color);
+        cairo_move_to(cr, -24, 17);
+        cairo_curve_to(cr, -48, 17, -49, -15, -28, -18);
+        cairo_curve_to(cr, -22, -45, 16, -45, 21, -17);
+        cairo_curve_to(cr, 47, -20, 50, 17, 26, 17);
+        cairo_close_path(cr);
+        cairo_fill(cr);
+
+        if (storm) {
+            cairo_move_to(cr, 0, 12);
+            cairo_line_to(cr, -12, 32);
+            cairo_line_to(cr, 0, 32);
+            cairo_line_to(cr, -5, 48);
+            cairo_line_to(cr, 15, 24);
+            cairo_line_to(cr, 3, 24);
+            cairo_line_to(cr, 10, 12);
+            cairo_fill(cr);
+        } else if (fog) {
+            cairo_move_to(cr, -28, 26);
+            cairo_line_to(cr, 28, 26);
+            cairo_move_to(cr, -19, 36);
+            cairo_line_to(cr, 19, 36);
+            cairo_stroke(cr);
+        } else if (rain || snow) {
+            for (int i = -1; i <= 1; i++) {
+                if (snow) {
+                    cairo_arc(cr, i * 21, i ? 28 : 36, 4, 0, 2 * G_PI);
+                    cairo_fill(cr);
+                } else {
+                    cairo_move_to(cr, i * 21 + 3, 26);
+                    cairo_line_to(cr, i * 21 - 3, 39);
+                    cairo_stroke(cr);
+                }
+            }
+        }
+    }
+
+    cairo_restore(cr);
+}
+
+static void
+weather_label(cairo_t *cr, int x, int y, int width, int size, unsigned color,
+              const char *value, gboolean bold)
+{
+    cairo_save(cr);
+    cairo_rectangle(cr, x, y - size, width, size * 1.35);
+    cairo_clip(cr);
+    text(cr, x, y, size, color, value, bold);
+    cairo_restore(cr);
+}
+
+static void
+draw_weather(cairo_t *cr, const shell_state *state)
+{
+    const WeatherInfo *w = weather_get_info(state->weather);
+    unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
+    unsigned fill = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
+    unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
+    unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
+    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+
+    rounded_rect(cr, 16, 16, 1248, 608, 32, card);
+    if (!*w->temperature) {
+        weather_icon(cr, w->icon, 640, 205, 140, fg);
+        center_text(cr, 640, 330, 40, fg, *w->city ? w->city : "Weather");
+        center_text(cr, 640, 404, 26, dim, *w->status ? w->status :
+                    "Allow location access or save a city in GNOME Weather");
+        return;
+    }
+
+    weather_label(cr, 64, 95, 636, 40, fg, w->city, TRUE);
+    char subtitle[128];
+    g_snprintf(subtitle, sizeof subtitle, "%s%s%s",
+               w->saved ? "Saved location" : "Current location",
+               *w->updated ? "  ·  " : "", w->updated);
+    text(cr, 64, 138, 22, dim, subtitle, FALSE);
+    weather_icon(cr, w->icon, 147, 259, 164, fg);
+    text(cr, 267, 276, 78, fg, w->temperature, TRUE);
+    weather_label(cr, 270, 328, 422, 27, accent, w->conditions, FALSE);
+
+    const char *labels[] = { "Feels like", "Humidity", "Wind" };
+    const char *values[] = { w->feels_like, w->humidity, w->wind };
+    for (int i = 0; i < 3; i++) {
+        int y = 58 + 98 * i;
+        rounded_rect(cr, 710, y, 508, 82, 22, fill);
+        text(cr, 736, y + 50, 22, dim, labels[i], FALSE);
+        weather_label(cr, 895, y + 50, 306, strlen(values[i]) > 19 ? 19 : 24,
+                      fg, values[i], TRUE);
+    }
+
+    if (!w->count)
+        center_text(cr, 640, 464, 24, dim, "Forecast unavailable");
+
+    for (guint i = 0; i < w->count; i++) {
+        const WeatherForecast *slot = &w->forecast[i];
+        int width = 1172 / w->count;
+        int x = 64 + i * width;
+        rounded_rect(cr, x, 386, width - 16, 146, 24, fill);
+        weather_icon(cr, slot->icon, x + 62, 459, 76, fg);
+        text(cr, x + 128, 444, 23, dim, slot->time, FALSE);
+        text(cr, x + 128, 493, 30, fg, slot->temperature, TRUE);
+    }
+
+    if (*w->status)
+        text(cr, 690, 588, 19, accent, w->status, FALSE);
+}
+
+static void
 draw_settings(cairo_t *cr, const shell_state *state)
 {
     unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
@@ -771,6 +941,8 @@ draw_settings(cairo_t *cr, const shell_state *state)
     rounded_rect(cr, 16, 16, 1248, 608, 32, card);
     text(cr, 64, 90, 38, fg, "Settings", TRUE);
     text(cr, 64, 158, 26, dim, "Display and privacy", FALSE);
+    text(cr, 64, 390, 22, dim, "Connection", FALSE);
+    text(cr, 64, 438, 26, fg, state->status, TRUE);
 }
 
 static void
@@ -807,7 +979,8 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
     unsigned fill = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
     unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
-    int active = state->page == PAGE_MAP_ONLY ? PAGE_HOME :
+    int active = state->page == PAGE_WEATHER ? (int)G_N_ELEMENTS(dock) - 1 :
+                 state->page == PAGE_MAP_ONLY ? PAGE_HOME :
                  state->page >= PAGE_TELEPHONY ? PAGE_TELEPHONY : state->page;
     gboolean selected = index == active;
     gboolean control = b->action >= ACTION_PREVIOUS && b->action <= ACTION_NEXT;
@@ -837,7 +1010,11 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
     cairo_translate(cr, b->x + b->w / 2, b->y + b->h / 2);
     set_color(cr, fg);
 
-    if (control) {
+    if (b->action == ACTION_WEATHER) {
+        const WeatherInfo *w = weather_get_info(state->weather);
+        weather_icon(cr, w->icon, -57, 0, 40, fg);
+        center_text(cr, 23, 0, 22, fg, *w->temperature ? w->temperature : "Weather");
+    } else if (control) {
         transport(cr, b->action, state->info.playing);
     } else {
         const char *label = b->label;
@@ -954,6 +1131,9 @@ shell_render(Shell *shell, cairo_surface_t *surface)
     case PAGE_LINE:
         draw_telephony(cr, &state);
         break;
+    case PAGE_WEATHER:
+        draw_weather(cr, &state);
+        break;
     case PAGE_SETTINGS:
         draw_settings(cr, &state);
         break;
@@ -962,14 +1142,12 @@ shell_render(Shell *shell, cairo_surface_t *surface)
     for (int i = 0; i < button_count(state.page); i++)
         draw_button(cr, &state, i);
 
-    if (state.page < PAGE_TELEPHONY && state.note.banner)
+    if ((state.page < PAGE_TELEPHONY || state.page == PAGE_WEATHER) && state.note.banner)
         draw_banner(cr, &state);
 
     GDateTime *now = g_date_time_new_now_local();
     char *clock = g_date_time_format(now, "%H:%M");
     unsigned fg = state.light ? LIGHT_TEXT : COLOR_TEXT;
-    unsigned dim = state.light ? LIGHT_DIM : COLOR_DIM;
-    text(cr, 924, 683, 17, dim, state.status, FALSE);
     text(cr, 1142, 686, 32, fg, clock, TRUE);
     g_free(clock);
     g_date_time_unref(now);
