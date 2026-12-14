@@ -60,6 +60,7 @@ typedef enum {
     ACTION_EVENTS_PREV,
     ACTION_EVENTS_NEXT,
     ACTION_WEATHER,
+    ACTION_NOTIFICATIONS,
     ACTION_TELEPHONY,
     ACTION_CANCEL,
     ACTION_DIAL,
@@ -100,6 +101,10 @@ typedef struct {
     MusicInfo info;
     Notifications *notifications;
     NotificationInfo note;
+    gboolean list_hidden;
+    gboolean list_open;
+    guint64 dismiss_serial;
+    int dismiss_target;
     gboolean hidden;
     int focus;
     int pressed;
@@ -117,7 +122,8 @@ static const shell_button dock[] = {
     { 366, 644, 190, 60, "Navigation", ACTION_NAVIGATION },
     { 572, 644, 155, 60, "Settings", ACTION_SETTINGS },
     { 743, 644, 164, 60, "Telephony", ACTION_TELEPHONY },
-    { 923, 644, 190, 60, "Weather", ACTION_WEATHER },
+    { 919, 644, 122, 60, "Weather", ACTION_WEATHER },
+    { 1053, 644, 60, 60, "Notifications", ACTION_NOTIFICATIONS },
     { 1125, 644, 143, 60, "Calendar", ACTION_CALENDAR }
 };
 
@@ -364,7 +370,16 @@ activate(shell_state *state, int index)
     if (!button || !call_enabled(state, button))
         return;
 
+    if (button->action != ACTION_NOTIFICATIONS)
+        state->list_open = FALSE;
+
     switch (button->action) {
+    case ACTION_NOTIFICATIONS:
+        if (state->page == PAGE_HOME)
+            state->list_hidden = !state->list_hidden;
+        else
+            state->list_open = !state->list_open;
+        break;
     case ACTION_CALENDAR:
         state->page = PAGE_CALENDAR;
         move_date(state, ACTION_TODAY);
@@ -473,12 +488,64 @@ shell_set_status(Shell *shell, const char *status)
     g_mutex_unlock(&shell->lock);
 }
 
+static int
+notification_hit(int x, int y)
+{
+    if (x >= 1160 && x < 1264 && y >= 392 && y < 440)
+        return 1;
+
+    if (x >= 1196 && x < 1264 && y >= 440 && y < 440 + 58 * NOTIFICATION_LIMIT)
+        return 2 + (y - 440) / 58;
+
+    return 0;
+}
+
 void
 shell_touch(Shell *shell, headunit_touch_action action, int x, int y)
 {
     g_mutex_lock(&shell->lock);
     shell_state *state = &shell->state;
-    int hit = hit_button(state->page, x, y);
+    gboolean visible = state->list_open || (state->page == PAGE_HOME && !state->list_hidden);
+    int target = visible ? notification_hit(x, y) : 0;
+
+    if (action == HEADUNIT_TOUCH_DOWN) {
+        state->dismiss_target = 0;
+        if (target && state->note.count && target <= (int)state->note.count + 1) {
+            state->dismiss_target = target;
+            state->dismiss_serial = state->note.items[target == 1 ? 0 : target - 2].serial;
+            state->tracking = FALSE;
+            state->pressed = -1;
+        }
+    }
+
+    if (state->dismiss_target) {
+        if (action == HEADUNIT_TOUCH_UP) {
+            if (target == state->dismiss_target)
+                notifications_dismiss(state->notifications, state->dismiss_serial, target == 1);
+
+            state->dismiss_target = 0;
+        }
+
+        g_mutex_unlock(&shell->lock);
+        return;
+    }
+
+    if (state->list_open && y < 638) {
+        if (action == HEADUNIT_TOUCH_DOWN) {
+            state->list_open = FALSE;
+            state->tracking = FALSE;
+            state->pressed = -1;
+        }
+
+        g_mutex_unlock(&shell->lock);
+        return;
+    }
+
+    int button_y = y;
+    if (state->page == PAGE_HOME && state->list_hidden && y < 638)
+        button_y -= 248;
+
+    int hit = hit_button(state->page, x, button_y);
     if (state->page == PAGE_CALENDAR && hit < 0)
         hit = calendar_hit(&state->date, x, y);
 
@@ -545,6 +612,16 @@ shell_key(Shell *shell, uint32_t keycode, int down)
 
     g_mutex_lock(&shell->lock);
     shell_state *state = &shell->state;
+    if (state->list_open && keycode == 4) {
+        state->list_open = FALSE;
+        state->pressed = -1;
+        g_mutex_unlock(&shell->lock);
+        return;
+    }
+
+    if (state->list_open && keycode >= 19 && keycode <= 22)
+        state->list_open = FALSE;
+
     int count = button_count(state->page);
     if (state->page == PAGE_CALENDAR && state->event_count <= AGENDA_ROWS)
         count -= 2;
@@ -750,27 +827,19 @@ draw_cover(cairo_t *cr, cairo_surface_t *art, double x, double y, double size)
 }
 
 static void
-draw_home(cairo_t *cr, const shell_state *state)
+draw_notification_list(cairo_t *cr, const shell_state *state)
 {
     unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
     unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
 
-    draw_map(cr, state, 16, 16, 832, 608);
-    rounded_rect(cr, 864, 16, 400, 360, 32, card);
-    text(cr, 888, 60, 24, accent, "Music", TRUE);
-    int label_x = state->info.art ? 1012 : 888;
-    if (state->info.art)
-        draw_cover(cr, state->info.art, 888, 88, 108);
-
-    media_label(cr, label_x, 132, state->info.art ? 26 : 34, fg, state->info.title, TRUE);
-    media_label(cr, label_x, 184, state->info.art ? 22 : 26, accent, state->info.artist, FALSE);
-    media_label(cr, 888, 226, 20, dim, state->info.status, FALSE);
     rounded_rect(cr, 864, 392, 400, 232, 32, card);
     const NotificationInfo *notes = &state->note;
     text(cr, 888, 429, 22, accent, "Notifications", TRUE);
-    if (!notes->count)
+    if (notes->count)
+        text(cr, 1180, 429, 20, accent, "Clear", TRUE);
+    else
         text(cr, 888, 508, 24, dim, "No new notifications", FALSE);
 
     for (guint i = 0; i < notes->count; i++) {
@@ -783,9 +852,64 @@ draw_home(cairo_t *cr, const shell_state *state)
         const char *app = *item->app ? item->app : "Notification";
         g_autofree char *heading = state->hidden || !*item->title ? g_strdup(app) :
                                    g_strdup_printf("%s  ·  %s", app, item->title);
+        cairo_save(cr);
+        cairo_rectangle(cr, 888, y, 304, 56);
+        cairo_clip(cr);
         media_label(cr, 890, y + 22, 18, active ? accent : fg, heading, TRUE);
         media_label(cr, 890, y + 45, 18, dim, state->hidden ? "Message hidden" : item->body, FALSE);
+        cairo_restore(cr);
+
+        cairo_save(cr);
+        set_color(cr, dim);
+        cairo_set_line_width(cr, 3);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_move_to(cr, 1217, y + 20);
+        cairo_line_to(cr, 1233, y + 36);
+        cairo_move_to(cr, 1233, y + 20);
+        cairo_line_to(cr, 1217, y + 36);
+        cairo_stroke(cr);
+        cairo_restore(cr);
     }
+}
+
+static void
+draw_home(cairo_t *cr, const shell_state *state)
+{
+    unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
+    unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
+    unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
+    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+
+    draw_map(cr, state, 16, 16, 832, 608);
+    if (state->list_hidden) {
+        rounded_rect(cr, 864, 16, 400, 608, 32, card);
+        text(cr, 888, 60, 24, accent, "Music", TRUE);
+        if (state->info.art) {
+            draw_cover(cr, state->info.art, 944, 88, 240);
+        } else {
+            rounded_rect(cr, 1036, 166, 56, 12, 3, accent);
+            for (int x = 1036; x <= 1084; x += 48) {
+                rounded_rect(cr, x, 170, 8, 64, 4, accent);
+                rounded_rect(cr, x - 22, 222, 30, 24, 12, accent);
+            }
+        }
+
+        media_label(cr, 888, 382, 30, fg, state->info.title, TRUE);
+        media_label(cr, 888, 426, 24, accent, state->info.artist, FALSE);
+        media_label(cr, 888, 472, 20, dim, state->info.status, FALSE);
+        return;
+    }
+
+    rounded_rect(cr, 864, 16, 400, 360, 32, card);
+    text(cr, 888, 60, 24, accent, "Music", TRUE);
+    int label_x = state->info.art ? 1012 : 888;
+    if (state->info.art)
+        draw_cover(cr, state->info.art, 888, 88, 108);
+
+    media_label(cr, label_x, 132, state->info.art ? 26 : 34, fg, state->info.title, TRUE);
+    media_label(cr, label_x, 184, state->info.art ? 22 : 26, accent, state->info.artist, FALSE);
+    media_label(cr, 888, 226, 20, dim, state->info.status, FALSE);
+    draw_notification_list(cr, state);
 }
 
 static void
@@ -1249,9 +1373,43 @@ draw_battery_clock(cairo_t *cr, const shell_state *state, unsigned fg)
 }
 
 static void
+draw_bell(cairo_t *cr, unsigned fg, unsigned fill, gboolean recent)
+{
+    set_color(cr, fg);
+    cairo_set_line_width(cr, 2.6);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_move_to(cr, 0, -16);
+    cairo_line_to(cr, 0, -13);
+    cairo_move_to(cr, -14, 9);
+    cairo_curve_to(cr, -8, 3, -13, -13, 0, -13);
+    cairo_curve_to(cr, 13, -13, 8, 3, 14, 9);
+    cairo_close_path(cr);
+    cairo_move_to(cr, -4, 14);
+    cairo_curve_to(cr, -2, 17, 2, 17, 4, 14);
+    cairo_stroke(cr);
+
+    if (recent) {
+        set_color(cr, fill);
+        cairo_arc(cr, 11, -11, 8, 0, 2 * G_PI);
+        cairo_fill(cr);
+        set_color(cr, 0xff795e);
+        cairo_arc(cr, 11, -11, 5, 0, 2 * G_PI);
+        cairo_fill(cr);
+    }
+}
+
+static void
 draw_button(cairo_t *cr, const shell_state *state, int index)
 {
     const shell_button *b = get_button(state->page, index);
+    shell_button shifted;
+    if (state->page == PAGE_HOME && state->list_hidden && index >= FIRST_ROW) {
+        shifted = *b;
+        shifted.y += 248;
+        b = &shifted;
+    }
+
     unsigned fill = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
     unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
@@ -1265,10 +1423,14 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
     }
 
     int active = state->page == PAGE_CALENDAR ? (int)G_N_ELEMENTS(dock) - 1 :
-                 state->page == PAGE_WEATHER ? (int)G_N_ELEMENTS(dock) - 2 :
+                 state->page == PAGE_WEATHER ? (int)G_N_ELEMENTS(dock) - 3 :
                  state->page == PAGE_MAP_ONLY ? PAGE_HOME :
                  state->page >= PAGE_TELEPHONY ? PAGE_TELEPHONY : state->page;
+
     gboolean selected = index == active;
+    if (b->action == ACTION_NOTIFICATIONS)
+        selected = state->page == PAGE_HOME ? !state->list_hidden : state->list_open;
+
     gboolean control = b->action >= ACTION_PREVIOUS && b->action <= ACTION_NEXT;
     gboolean primary = selected || b->action == ACTION_PLAY;
     int radius = b->h / 2;
@@ -1301,10 +1463,16 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
     } else if (b->action >= ACTION_MONTH_PREV && b->action <= ACTION_DAY_NEXT) {
         gboolean prev = b->action == ACTION_MONTH_PREV || b->action == ACTION_DAY_PREV;
         transport(cr, prev ? ACTION_PREVIOUS : ACTION_NEXT, FALSE);
+    } else if (b->action == ACTION_NOTIFICATIONS) {
+        draw_bell(cr, fg, fill, state->note.count > 0);
     } else if (b->action == ACTION_WEATHER) {
         const WeatherInfo *w = weather_get_info(state->weather);
-        weather_icon(cr, w->icon, -57, 0, 40, fg);
-        center_text(cr, 23, 0, 22, fg, *w->temperature ? w->temperature : "Weather");
+        if (*w->temperature) {
+            weather_icon(cr, w->icon, -35, 0, 32, fg);
+            center_text(cr, 15, 0, 18, fg, w->temperature);
+        } else {
+            center_text(cr, 0, 0, 20, fg, "Weather");
+        }
     } else if (control) {
         transport(cr, b->action, state->info.playing);
     } else {
@@ -1389,6 +1557,7 @@ shell_render(Shell *shell, cairo_surface_t *surface)
     if (incoming || (live->page >= PAGE_TELEPHONY && live->page <= PAGE_RING &&
                      (live->page != target || changed))) {
         live->tracking = FALSE;
+        live->list_open = FALSE;
         live->page = target;
         live->pressed = -1;
         live->focus = PAGE_TELEPHONY;
@@ -1403,11 +1572,11 @@ shell_render(Shell *shell, cairo_surface_t *surface)
             live->event_offset = 0;
     }
 
+    notifications_snapshot(live->notifications, &live->note);
     shell_state state = shell->state;
     g_mutex_unlock(&shell->lock);
 
     music_snapshot(state.music, &state.info);
-    notifications_snapshot(state.notifications, &state.note);
     cairo_t *cr = cairo_create(surface);
     cairo_scale(cr, cairo_image_surface_get_width(surface) / (double)SHELL_WIDTH,
                 cairo_image_surface_get_height(surface) / (double)SHELL_HEIGHT);
@@ -1444,6 +1613,13 @@ shell_render(Shell *shell, cairo_surface_t *surface)
 
     for (int i = 0; i < button_count(state.page); i++)
         draw_button(cr, &state, i);
+
+    if (state.list_open) {
+        cairo_set_source_rgba(cr, 0, 0, 0, 0.38);
+        cairo_rectangle(cr, 0, 0, SHELL_WIDTH, 634);
+        cairo_fill(cr);
+        draw_notification_list(cr, &state);
+    }
 
     if ((state.page < PAGE_TELEPHONY || state.page == PAGE_WEATHER || state.page == PAGE_CALENDAR) &&
         state.note.banner)

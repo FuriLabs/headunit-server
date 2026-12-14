@@ -15,11 +15,10 @@ typedef struct {
     struct {
         NotificationItem item;
         gint64 received;
-        gboolean pending;
+        guint32 replaces;
     } recent[NOTIFICATION_LIMIT];
     guint count;
-    NotificationItem current;
-    gint64 until;
+    guint64 latest;
 } Inbox;
 
 struct notifications {
@@ -72,16 +71,31 @@ observe(GDBusConnection *bus, GDBusMessage *message, gboolean incoming, gpointer
         read_field(args, 0, info.app, sizeof info.app);
         read_field(args, 3, info.title, sizeof info.title);
         read_field(args, 4, info.body, sizeof info.body);
-        g_mutex_lock(&inbox->lock);
+        guint32 replaces;
+        g_variant_get_child(args, 1, "u", &replaces);
 
-        if (inbox->count < NOTIFICATION_LIMIT)
+        g_mutex_lock(&inbox->lock);
+        guint position = 0;
+        while (position < inbox->count) {
+            const NotificationItem *old = &inbox->recent[position].item;
+            if (!g_strcmp0(info.app, old->app) &&
+                ((replaces && replaces == inbox->recent[position].replaces) ||
+                 (!g_strcmp0(info.title, old->title) && !g_strcmp0(info.body, old->body))))
+                break;
+
+            position++;
+        }
+
+        if (position == inbox->count && inbox->count < NOTIFICATION_LIMIT)
             inbox->count++;
-        for (guint i = inbox->count - 1; i > 0; i--)
+
+        for (guint i = MIN(position, NOTIFICATION_LIMIT - 1); i > 0; i--)
             inbox->recent[i] = inbox->recent[i - 1];
 
+        info.serial = ++inbox->latest;
         inbox->recent[0].item = info;
         inbox->recent[0].received = g_get_monotonic_time();
-        inbox->recent[0].pending = TRUE;
+        inbox->recent[0].replaces = replaces;
         g_mutex_unlock(&inbox->lock);
     }
 
@@ -153,22 +167,12 @@ notifications_snapshot(Notifications *n, NotificationInfo *info)
         box->recent[box->count].item = (NotificationItem){ 0 };
     }
 
-    if (now >= box->until) {
-        box->current = (NotificationItem){ 0 };
-        box->until = 0;
-        for (guint i = box->count; i > 0; i--) {
-            if (!box->recent[i - 1].pending)
-                continue;
-
-            box->recent[i - 1].pending = FALSE;
-            box->current = box->recent[i - 1].item;
-            box->until = now + interval;
-            break;
-        }
+    if (box->count && box->recent[0].item.serial == box->latest &&
+        now - box->recent[0].received < interval) {
+        info->banner = TRUE;
+        info->current = box->recent[0].item;
     }
 
-    info->banner = box->until > now;
-    info->current = box->current;
     info->count = box->count;
 
     for (guint i = 0; i < box->count; i++)
@@ -176,6 +180,27 @@ notifications_snapshot(Notifications *n, NotificationInfo *info)
 
     if (box->count)
         info->highlight = ((now - box->recent[0].received) / interval) % box->count;
+
+    g_mutex_unlock(&box->lock);
+}
+
+void
+notifications_dismiss(Notifications *n, guint64 serial, gboolean older)
+{
+    Inbox *box = n->inbox;
+    g_mutex_lock(&box->lock);
+    guint kept = 0;
+
+    for (guint i = 0; i < box->count; i++) {
+        guint64 id = box->recent[i].item.serial;
+        if (id == serial || (older && id < serial))
+            continue;
+
+        box->recent[kept++] = box->recent[i];
+    }
+
+    while (box->count > kept)
+        box->recent[--box->count].item = (NotificationItem){ 0 };
 
     g_mutex_unlock(&box->lock);
 }
