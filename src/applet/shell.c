@@ -5,6 +5,7 @@
 
 #include "shell.h"
 #include "music.h"
+#include "telephony.h"
 #include "notifications.h"
 
 #include <glib.h>
@@ -28,6 +29,10 @@ typedef enum {
     PAGE_MEDIA,
     PAGE_NAVIGATION,
     PAGE_SETTINGS,
+    PAGE_TELEPHONY,
+    PAGE_CONFIRM,
+    PAGE_LINE,
+    PAGE_RING,
     PAGE_MAP_ONLY
 } shell_page;
 
@@ -40,7 +45,12 @@ typedef enum {
     ACTION_PLAY,
     ACTION_NEXT,
     ACTION_THEME,
-    ACTION_PRIVACY
+    ACTION_PRIVACY,
+    ACTION_TELEPHONY,
+    ACTION_CANCEL,
+    ACTION_DIAL,
+    ACTION_ANSWER,
+    ACTION_HANGUP
 } shell_action;
 
 typedef struct {
@@ -55,6 +65,16 @@ typedef struct {
 typedef struct {
     shell_page page;
     gboolean light;
+    Telephony *telephony;
+    CallInfo call;
+    CallRequest request;
+    ContactPage contacts;
+    int scroll;
+    int drag_y;
+    int drag_scroll;
+    gboolean tracking;
+    gboolean dragging;
+    Contact selected;
     Music *music;
     MusicInfo info;
     Notifications *notifications;
@@ -74,7 +94,29 @@ static const shell_button dock[] = {
     { 24, 644, 155, 60, "Home", ACTION_HOME },
     { 195, 644, 155, 60, "Media", ACTION_MEDIA },
     { 366, 644, 190, 60, "Navigation", ACTION_NAVIGATION },
-    { 572, 644, 155, 60, "Settings", ACTION_SETTINGS }
+    { 572, 644, 155, 60, "Settings", ACTION_SETTINGS },
+    { 743, 644, 164, 60, "Telephony", ACTION_TELEPHONY }
+};
+
+#define LIST_TOP 124
+#define ROW_HEIGHT 94
+#define LIST_HEIGHT (5 * ROW_HEIGHT)
+#define FIRST_ROW ((int)G_N_ELEMENTS(dock))
+
+G_STATIC_ASSERT(CONTACT_PAGE_SIZE >= LIST_HEIGHT / ROW_HEIGHT + 1);
+
+static const shell_button confirm_buttons[] = {
+    { 324, 406, 288, 88, "Cancel", ACTION_CANCEL },
+    { 668, 406, 288, 88, "Call", ACTION_DIAL }
+};
+
+static const shell_button ring_buttons[] = {
+    { 324, 406, 288, 88, "Answer", ACTION_ANSWER },
+    { 668, 406, 288, 88, "Decline", ACTION_HANGUP }
+};
+
+static const shell_button line_buttons[] = {
+    { 480, 406, 320, 88, "End call", ACTION_HANGUP }
 };
 
 static const shell_button home_buttons[] = {
@@ -98,6 +140,15 @@ static int
 page_buttons(shell_page page, const shell_button **buttons)
 {
     switch (page) {
+    case PAGE_CONFIRM:
+        *buttons = confirm_buttons;
+        return G_N_ELEMENTS(confirm_buttons);
+    case PAGE_RING:
+        *buttons = ring_buttons;
+        return G_N_ELEMENTS(ring_buttons);
+    case PAGE_LINE:
+        *buttons = line_buttons;
+        return G_N_ELEMENTS(line_buttons);
     case PAGE_HOME:
         *buttons = home_buttons;
         return G_N_ELEMENTS(home_buttons);
@@ -148,14 +199,88 @@ hit_button(shell_page page, int x, int y)
     return -1;
 }
 
+static shell_page
+call_page(const CallInfo *info)
+{
+    if (!strcmp(info->state, "incoming") || !strcmp(info->state, "waiting"))
+        return PAGE_RING;
+    return *info->path ? PAGE_LINE : PAGE_TELEPHONY;
+}
+
+static gboolean
+call_enabled(const shell_state *state, const shell_button *button)
+{
+    const CallInfo *call = &state->call;
+    if (button->action < ACTION_CANCEL)
+        return TRUE;
+    if (call->busy || state->request != CALL_NONE)
+        return FALSE;
+    switch (button->action) {
+    case ACTION_DIAL:
+        return call->can_dial && *state->selected.number;
+    default:
+        return TRUE;
+    }
+}
+
+static int
+scroll_limit(const shell_state *state)
+{
+    return MAX(0, (int)state->contacts.total * ROW_HEIGHT - LIST_HEIGHT);
+}
+
+static gboolean
+in_list(int x, int y)
+{
+    return x >= 48 && x < 1224 && y >= LIST_TOP && y < LIST_TOP + LIST_HEIGHT;
+}
+
+static int
+contact_at(const shell_state *state, int x, int y)
+{
+    if (!in_list(x, y))
+        return -1;
+
+    int row = (state->scroll + y - LIST_TOP) / ROW_HEIGHT;
+    return row < (int)state->contacts.total ? FIRST_ROW + row : -1;
+}
+
 static void
 activate(shell_state *state, int index)
 {
+    if (state->page == PAGE_TELEPHONY && index >= FIRST_ROW) {
+        int row = index - FIRST_ROW - (int)state->contacts.offset;
+        if (row < 0 || row >= CONTACT_PAGE_SIZE || !*state->contacts.rows[row].number ||
+            state->call.busy || state->request != CALL_NONE)
+            return;
+
+        state->selected = state->contacts.rows[row];
+        state->page = PAGE_CONFIRM;
+        state->focus = FIRST_ROW;
+        return;
+    }
+
     const shell_button *button = get_button(state->page, index);
-    if (!button)
+    if (!button || !call_enabled(state, button))
         return;
 
     switch (button->action) {
+    case ACTION_TELEPHONY:
+        state->page = call_page(&state->call);
+        break;
+    case ACTION_CANCEL:
+        state->page = PAGE_TELEPHONY;
+        state->focus = PAGE_TELEPHONY;
+        break;
+    case ACTION_DIAL:
+        state->request = CALL_DIAL;
+        break;
+    case ACTION_ANSWER:
+        state->request = CALL_ANSWER;
+        break;
+    case ACTION_HANGUP:
+        state->request = CALL_HANGUP;
+        break;
     case ACTION_HOME:
         state->page = state->page == PAGE_HOME ? PAGE_MAP_ONLY : PAGE_HOME;
         state->focus = 0;
@@ -192,6 +317,7 @@ shell_new(void)
 {
     Shell *shell = g_new0(Shell, 1);
     g_mutex_init(&shell->lock);
+    shell->state.telephony = telephony_new();
     shell->state.music = music_new();
     shell->state.notifications = notifications_new();
     shell->state.pressed = -1;
@@ -206,6 +332,7 @@ shell_free(Shell *shell)
         return;
 
     notifications_free(shell->state.notifications);
+    telephony_free(shell->state.telephony);
     music_free(shell->state.music);
     g_mutex_clear(&shell->lock);
     g_free(shell);
@@ -227,15 +354,54 @@ shell_touch(Shell *shell, headunit_touch_action action, int x, int y)
     int hit = hit_button(state->page, x, y);
 
     if (action == HEADUNIT_TOUCH_DOWN) {
+        state->tracking = state->page == PAGE_TELEPHONY && in_list(x, y);
+        state->dragging = FALSE;
+        if (state->tracking) {
+            state->drag_y = y;
+            state->drag_scroll = state->scroll;
+            hit = contact_at(state, x, y);
+        }
         state->pressed = hit;
         if (hit >= 0)
             state->focus = hit;
+    } else if (state->tracking && state->page == PAGE_TELEPHONY) {
+        int delta = state->drag_y - y;
+        if (x == -1 && y == -1) {
+            state->pressed = -1;
+            state->tracking = FALSE;
+        } else if (state->dragging || ABS(delta) >= 10) {
+            state->dragging = TRUE;
+            state->pressed = -1;
+            state->focus = PAGE_TELEPHONY;
+            state->scroll = CLAMP(state->drag_scroll + delta, 0, scroll_limit(state));
+        }
+        if (action == HEADUNIT_TOUCH_UP) {
+            hit = contact_at(state, x, y);
+            if (hit >= 0 && hit == state->pressed && !state->dragging)
+                activate(state, hit);
+            state->tracking = FALSE;
+            state->pressed = -1;
+        }
     } else if (action == HEADUNIT_TOUCH_UP) {
         if (hit >= 0 && hit == state->pressed)
             activate(state, hit);
         state->pressed = -1;
     }
 
+    g_mutex_unlock(&shell->lock);
+}
+
+void
+shell_scroll(Shell *shell, int rows)
+{
+    g_mutex_lock(&shell->lock);
+    shell_state *state = &shell->state;
+    if (state->page == PAGE_TELEPHONY) {
+        state->tracking = FALSE;
+        state->pressed = -1;
+        state->focus = PAGE_TELEPHONY;
+        state->scroll = CLAMP(state->scroll + rows * ROW_HEIGHT, 0, scroll_limit(state));
+    }
     g_mutex_unlock(&shell->lock);
 }
 
@@ -248,6 +414,24 @@ shell_key(Shell *shell, uint32_t keycode, int down)
     g_mutex_lock(&shell->lock);
     shell_state *state = &shell->state;
     int count = button_count(state->page);
+    state->tracking = FALSE;
+    if (state->page == PAGE_TELEPHONY && state->contacts.total &&
+        (keycode == 19 || keycode == 20)) {
+        int row = state->focus - FIRST_ROW;
+        if (row < 0)
+            row = state->scroll / ROW_HEIGHT;
+        else
+            row = CLAMP(row + (keycode == 19 ? -1 : 1), 0, (int)state->contacts.total - 1);
+        state->focus = FIRST_ROW + row;
+        state->scroll = CLAMP(state->scroll, (row + 1) * ROW_HEIGHT - LIST_HEIGHT,
+                              row * ROW_HEIGHT);
+        state->pressed = -1;
+        g_mutex_unlock(&shell->lock);
+        return;
+    }
+    if (state->page == PAGE_TELEPHONY && state->focus >= FIRST_ROW &&
+        (keycode == 21 || keycode == 22))
+        state->focus = PAGE_TELEPHONY;
 
     switch (keycode) {
     case 85:
@@ -269,8 +453,8 @@ shell_key(Shell *shell, uint32_t keycode, int down)
         activate(state, 0);
         break;
     case 4: /* Back */
-        state->page = PAGE_HOME;
-        state->focus = 0;
+        state->page = state->page == PAGE_CONFIRM ? PAGE_TELEPHONY : PAGE_HOME;
+        state->focus = state->page;
         break;
     case 19: /* Up */
     case 21: /* Left */
@@ -364,12 +548,14 @@ draw_map(cairo_t *cr, const shell_state *state, int x, int y, int w, int h)
     rounded_rect(cr, 100, 64, 270, 210, 22, state->light ? 0xb7ddcc : 0x1c3a36);
     set_color(cr, state->light ? 0xf5f9fa : 0x2b3c46);
     cairo_set_line_width(cr, 5);
+
     for (int i = -800; i <= 800; i += 80) {
         cairo_move_to(cr, i, -640);
         cairo_line_to(cr, i, 640);
         cairo_move_to(cr, -800, i);
         cairo_line_to(cr, 800, i);
     }
+
     cairo_stroke(cr);
     set_color(cr, state->light ? 0x91cee9 : 0x16455e);
     cairo_set_line_width(cr, 64);
@@ -489,6 +675,93 @@ draw_media(cairo_t *cr, const shell_state *state)
 }
 
 static void
+draw_telephony(cairo_t *cr, const shell_state *state)
+{
+    const CallInfo *call = &state->call;
+    unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
+    unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
+    unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
+    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    const char *status = *call->error ? call->error : call->busy ? "Connecting…" : "";
+
+    rounded_rect(cr, 16, 16, 1248, 608, 32, card);
+    if (state->page == PAGE_TELEPHONY) {
+        const ContactPage *page = &state->contacts;
+        text(cr, 64, 90, 38, fg, "Contacts", TRUE);
+        if (!page->total) {
+            center_text(cr, 640, 348, 30, dim, page->status);
+            return;
+        }
+
+        cairo_save(cr);
+        cairo_rectangle(cr, 48, LIST_TOP, 1176, LIST_HEIGHT);
+        cairo_clip(cr);
+        for (int i = 0; i < CONTACT_PAGE_SIZE && page->offset + i < page->total; i++) {
+            const Contact *contact = &page->rows[i];
+            int row = (int)page->offset + i;
+            int y = LIST_TOP + row * ROW_HEIGHT - state->scroll;
+            if (y >= LIST_TOP + LIST_HEIGHT)
+                break;
+            int index = FIRST_ROW + row;
+            gboolean pressed = state->pressed == index;
+            unsigned fill = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
+            unsigned ink = state->light ? LIGHT_CARD : COLOR_BG;
+
+            if (state->focus == index)
+                rounded_rect(cr, 48, y, 1176, 92, 22, accent);
+            rounded_rect(cr, 51, y + 3, 1170, 86, 19, pressed ? accent : fill);
+            cairo_save(cr);
+            cairo_rectangle(cr, 82, y + 4, 1070, 84);
+            cairo_clip(cr);
+            text(cr, 82, y + 40, 26, pressed ? ink : fg, contact->name, TRUE);
+            text(cr, 82, y + 72, 21, pressed ? ink : dim, contact->number, FALSE);
+            cairo_restore(cr);
+            set_color(cr, pressed ? ink : accent);
+            cairo_set_line_width(cr, 3);
+            cairo_move_to(cr, 1174, y + 36);
+            cairo_line_to(cr, 1184, y + 46);
+            cairo_line_to(cr, 1174, y + 56);
+            cairo_stroke(cr);
+        }
+        cairo_restore(cr);
+
+        int limit = scroll_limit(state);
+        if (limit > 0) {
+            int height = MAX(32, LIST_HEIGHT * LIST_HEIGHT / (limit + LIST_HEIGHT));
+            double pos = (LIST_HEIGHT - height) * (double)state->scroll / limit;
+            rounded_rect(cr, 1236, LIST_TOP + pos, 6, height, 3, accent);
+        }
+        return;
+    }
+
+    if (state->page == PAGE_CONFIRM) {
+        center_text(cr, 640, 140, 26, accent, "Call contact");
+        cairo_save(cr);
+        cairo_rectangle(cr, 70, 168, 1140, 100);
+        cairo_clip(cr);
+        center_text(cr, 640, 218, 46, fg, state->selected.name);
+        cairo_restore(cr);
+        center_text(cr, 640, 292, 32, dim, state->selected.number);
+        center_text(cr, 640, 354, 22, accent, status);
+        return;
+    }
+
+    const char *title = "In call";
+    if (state->page == PAGE_RING)
+        title = !strcmp(call->state, "waiting") ? "Call waiting" : "Incoming call";
+    else if (!strcmp(call->state, "dialing"))
+        title = "Dialing…";
+    else if (!strcmp(call->state, "alerting"))
+        title = "Ringing…";
+    else if (!strcmp(call->state, "held"))
+        title = "On hold";
+
+    center_text(cr, 640, 156, 32, accent, title);
+    center_text(cr, 640, 252, strlen(call->number) > 25 ? 32 : 56, fg, call->number);
+    center_text(cr, 640, 332, 24, dim, status);
+}
+
+static void
 draw_settings(cairo_t *cr, const shell_state *state)
 {
     unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
@@ -513,6 +786,7 @@ transport(cairo_t *cr, shell_action action, gboolean playing)
             cairo_line_to(cr, -10, 17);
             cairo_close_path(cr);
         }
+
         cairo_fill(cr);
     } else {
         int d = action == ACTION_NEXT ? 1 : -1;
@@ -533,7 +807,9 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
     unsigned fill = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
     unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
-    gboolean selected = index == (state->page == PAGE_MAP_ONLY ? 0 : (int)state->page);
+    int active = state->page == PAGE_MAP_ONLY ? PAGE_HOME :
+                 state->page >= PAGE_TELEPHONY ? PAGE_TELEPHONY : state->page;
+    gboolean selected = index == active;
     gboolean control = b->action >= ACTION_PREVIOUS && b->action <= ACTION_NEXT;
     gboolean primary = selected || b->action == ACTION_PLAY;
     int radius = b->h / 2;
@@ -542,6 +818,15 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
         fill = accent;
         fg = state->light ? LIGHT_CARD : COLOR_BG;
     }
+
+    if (!call_enabled(state, b)) {
+        fg = state->light ? LIGHT_DIM : COLOR_DIM;
+    } else if (b->action == ACTION_DIAL || b->action == ACTION_ANSWER ||
+               b->action == ACTION_HANGUP) {
+        fill = b->action == ACTION_HANGUP ? 0xb83342 : 0x10754b;
+        fg = 0xffffff;
+    }
+
     if (index == state->pressed)
         fill = state->light ? 0x28445d : 0xe0f6ff;
     if (index == state->focus && !selected)
@@ -551,6 +836,7 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
     cairo_save(cr);
     cairo_translate(cr, b->x + b->w / 2, b->y + b->h / 2);
     set_color(cr, fg);
+
     if (control) {
         transport(cr, b->action, state->info.playing);
     } else {
@@ -561,6 +847,7 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
             label = "Show message text";
         center_text(cr, 0, 0, 22, fg, label);
     }
+
     cairo_restore(cr);
 }
 
@@ -591,6 +878,54 @@ void
 shell_render(Shell *shell, cairo_surface_t *surface)
 {
     g_mutex_lock(&shell->lock);
+    shell_state *live = &shell->state;
+    CallInfo previous = live->call;
+    telephony_update(live->telephony, live->request, &live->selected, &live->call);
+
+    if (live->page == PAGE_TELEPHONY || live->page == PAGE_CONFIRM) {
+        guint revision = live->contacts.revision;
+        live->contacts.offset = live->scroll / ROW_HEIGHT;
+        telephony_contacts(live->telephony, &live->contacts);
+        live->scroll = MIN(live->scroll, scroll_limit(live));
+
+        if (live->contacts.total && live->contacts.offset != (guint)(live->scroll / ROW_HEIGHT)) {
+            live->contacts.offset = live->scroll / ROW_HEIGHT;
+            telephony_contacts(live->telephony, &live->contacts);
+        }
+
+        if (revision != live->contacts.revision || !live->contacts.total) {
+            live->tracking = FALSE;
+            if (live->focus >= FIRST_ROW)
+                live->focus = PAGE_TELEPHONY;
+
+            if (live->page == PAGE_CONFIRM) {
+                live->page = PAGE_TELEPHONY;
+                live->focus = PAGE_TELEPHONY;
+                live->pressed = -1;
+            } else if (live->pressed >= (int)G_N_ELEMENTS(dock)) {
+                live->pressed = -1;
+            }
+        }
+    }
+
+    live->request = CALL_NONE;
+    shell_page target = call_page(&live->call);
+    if (live->page == PAGE_CONFIRM && target == PAGE_TELEPHONY)
+        target = PAGE_CONFIRM;
+
+    gboolean changed = strcmp(previous.path, live->call.path) != 0 ||
+                       previous.serial != live->call.serial ||
+                       previous.generation != live->call.generation;
+    gboolean incoming = target == PAGE_RING && (changed || call_page(&previous) != PAGE_RING);
+
+    if (incoming || (live->page >= PAGE_TELEPHONY && live->page <= PAGE_RING &&
+                     (live->page != target || changed))) {
+        live->tracking = FALSE;
+        live->page = target;
+        live->pressed = -1;
+        live->focus = PAGE_TELEPHONY;
+    }
+
     shell_state state = shell->state;
     g_mutex_unlock(&shell->lock);
 
@@ -613,6 +948,12 @@ shell_render(Shell *shell, cairo_surface_t *surface)
     case PAGE_NAVIGATION:
         draw_map(cr, &state, 16, 16, 1248, 608);
         break;
+    case PAGE_TELEPHONY:
+    case PAGE_CONFIRM:
+    case PAGE_RING:
+    case PAGE_LINE:
+        draw_telephony(cr, &state);
+        break;
     case PAGE_SETTINGS:
         draw_settings(cr, &state);
         break;
@@ -621,14 +962,14 @@ shell_render(Shell *shell, cairo_surface_t *surface)
     for (int i = 0; i < button_count(state.page); i++)
         draw_button(cr, &state, i);
 
-    if (state.page != PAGE_MAP_ONLY && state.note.banner)
+    if (state.page < PAGE_TELEPHONY && state.note.banner)
         draw_banner(cr, &state);
 
     GDateTime *now = g_date_time_new_now_local();
     char *clock = g_date_time_format(now, "%H:%M");
     unsigned fg = state.light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned dim = state.light ? LIGHT_DIM : COLOR_DIM;
-    text(cr, 752, 683, 21, dim, state.status, FALSE);
+    text(cr, 924, 683, 17, dim, state.status, FALSE);
     text(cr, 1142, 686, 32, fg, clock, TRUE);
     g_free(clock);
     g_date_time_unref(now);

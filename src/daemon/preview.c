@@ -130,6 +130,10 @@ preview_poll(Preview *preview, Shell *shell)
                 }
             }
             break;
+        case SDL_MOUSEWHEEL:
+            shell_scroll(shell, event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ?
+                         event.wheel.y : -event.wheel.y);
+            break;
         case SDL_MOUSEMOTION:
             if (preview->pressed)
                 send_touch(preview, shell, HEADUNIT_TOUCH_MOVE, event.motion.x, event.motion.y);

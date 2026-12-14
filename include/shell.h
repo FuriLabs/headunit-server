@@ -60,6 +60,15 @@ void
 shell_touch(Shell *shell, headunit_touch_action action, int x, int y);
 
 /**
+ * Scroll the contact list by a number of rows.
+ *
+ * @param shell Shell instance
+ * @param rows Positive to scroll down, negative to scroll up
+ */
+void
+shell_scroll(Shell *shell, int rows);
+
+/**
  * Handle an Android keycode.
  *
  * @param shell Shell instance
