@@ -107,6 +107,7 @@ typedef struct {
     NotificationInfo note;
     gboolean list_hidden;
     gboolean list_open;
+    int banner_y;
     guint64 dismiss_serial;
     int dismiss_target;
     gboolean hidden;
@@ -115,7 +116,39 @@ typedef struct {
     char status[48];
 } shell_state;
 
+typedef struct {
+    cairo_surface_t *frame;
+    cairo_surface_t *outgoing;
+    shell_page page;
+    shell_page from;
+    gboolean list_hidden;
+    double expand_from;
+    double expansion;
+    gint64 expand_start;
+    char track[512];
+    gboolean light;
+    gboolean hidden;
+    gint64 page_start;
+    gint64 dock_start;
+    shell_action recent[3];
+    shell_action previous[3];
+    gint64 banner_start;
+    NotificationItem banner;
+    NotificationItem leaving;
+    gint64 list_start;
+    gboolean list_open;
+    double list_from;
+    gint64 rows_start;
+    NotificationInfo rows;
+    NotificationInfo old_rows;
+    guint day;
+    int event_offset;
+    gint64 press_start;
+    int pressed;
+} Motion;
+
 struct shell {
+    Motion motion;
     GMutex lock;
     shell_state state;
 };
@@ -542,6 +575,8 @@ shell_free(Shell *shell)
     if (!shell)
         return;
 
+    g_clear_pointer(&shell->motion.frame, cairo_surface_destroy);
+    g_clear_pointer(&shell->motion.outgoing, cairo_surface_destroy);
     notifications_free(shell->state.notifications);
     telephony_free(shell->state.telephony);
     battery_free(shell->state.battery);
@@ -585,7 +620,7 @@ shell_touch(Shell *shell, headunit_touch_action action, int x, int y)
     shell_state *state = &shell->state;
     gboolean visible = state->list_open || (state->page == PAGE_HOME && !state->list_hidden);
     int target = visible ? notification_hit(x, y) : 0;
-    if (banner_visible(state) && x >= 48 && x < 728 && y >= 38 && y < 180)
+    if (banner_visible(state) && x >= 48 && x < 728 && y >= state->banner_y && y < state->banner_y + 142)
         target = -1;
 
     if (action == HEADUNIT_TOUCH_DOWN) {
@@ -926,7 +961,7 @@ draw_cover(cairo_t *cr, cairo_surface_t *art, double x, double y, double size)
 }
 
 static void
-draw_notification_list(cairo_t *cr, const shell_state *state)
+draw_notification_list(cairo_t *cr, const shell_state *state, const Motion *motion, double rows)
 {
     unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
@@ -941,9 +976,38 @@ draw_notification_list(cairo_t *cr, const shell_state *state)
     else
         text(cr, 888, 508, 24, dim, "No new notifications", FALSE);
 
-    for (guint i = 0; i < notes->count; i++) {
-        const NotificationItem *item = &notes->items[i];
+    cairo_save(cr);
+    cairo_rectangle(cr, 876, 440, 376, 176);
+    cairo_clip(cr);
+    guint leaving = rows < 1 ? motion->old_rows.count : 0;
+    for (guint i = 0; i < notes->count + leaving; i++) {
+        gboolean removed = i >= notes->count;
+        const NotificationItem *item = removed ? &motion->old_rows.items[i - notes->count] : &notes->items[i];
+        if (removed) {
+            gboolean found = FALSE;
+            for (guint j = 0; j < notes->count; j++) {
+                if (item->serial == notes->items[j].serial)
+                    found = TRUE;
+            }
+
+            if (found)
+                continue;
+        }
+
+        cairo_save(cr);
+        if (removed) {
+            cairo_translate(cr, 96 * rows, 0);
+            cairo_push_group(cr);
+        }
+
         int y = 440 + 58 * i;
+        int origin = y - 32;
+        for (guint j = 0; j < motion->old_rows.count; j++) {
+            if (item->serial == motion->old_rows.items[j].serial)
+                origin = 440 + 58 * j;
+        }
+
+        y = removed ? origin : y + (int)((origin - y) * (1 - rows));
         gboolean active = i == notes->highlight;
         if (active)
             rounded_rect(cr, 876, y, 376, 56, 16, state->light ? LIGHT_BUTTON : COLOR_BUTTON);
@@ -968,47 +1032,59 @@ draw_notification_list(cairo_t *cr, const shell_state *state)
         cairo_line_to(cr, 1217, y + 36);
         cairo_stroke(cr);
         cairo_restore(cr);
+
+        if (removed) {
+            cairo_pop_group_to_source(cr);
+            cairo_paint_with_alpha(cr, 1 - rows);
+        }
+
+        cairo_restore(cr);
     }
+
+    cairo_restore(cr);
 }
 
 static void
-draw_home(cairo_t *cr, const shell_state *state)
+draw_sidebar(cairo_t *cr, const shell_state *state, const Motion *motion, double rows)
 {
     unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
     unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
 
-    draw_map(cr, state, 16, 16, 832, 608);
-    if (state->list_hidden) {
-        rounded_rect(cr, 864, 16, 400, 608, 32, card);
-        text(cr, 888, 60, 24, accent, "Music", TRUE);
-        if (state->info.art) {
-            draw_cover(cr, state->info.art, 944, 88, 240);
-        } else {
-            rounded_rect(cr, 1036, 166, 56, 12, 3, accent);
-            for (int x = 1036; x <= 1084; x += 48) {
-                rounded_rect(cr, x, 170, 8, 64, 4, accent);
-                rounded_rect(cr, x - 22, 222, 30, 24, 12, accent);
-            }
+    double expand = motion->expansion;
+    rounded_rect(cr, 864, 16, 400, 360 + 248 * expand, 32, card);
+    text(cr, 888, 60, 24, accent, "Music", TRUE);
+    double reveal = MAX(0.0, 2 * expand - 1);
+    int label_x = state->info.art ? 1012 - 124 * reveal : 888;
+
+    if (state->info.art) {
+        draw_cover(cr, state->info.art, 888 + 56 * reveal, 88, 108 + 132 * reveal);
+    } else if (expand > 0) {
+        cairo_save(cr);
+        cairo_translate(cr, 1064, 84 + 122 * expand);
+        cairo_scale(cr, expand, expand);
+        rounded_rect(cr, -28, -40, 56, 12, 3, accent);
+        for (int x = -28; x <= 20; x += 48) {
+            rounded_rect(cr, x, -36, 8, 64, 4, accent);
+            rounded_rect(cr, x - 22, 16, 30, 24, 12, accent);
         }
 
-        media_label(cr, 888, 382, 30, fg, state->info.title, TRUE);
-        media_label(cr, 888, 426, 24, accent, state->info.artist, FALSE);
-        media_label(cr, 888, 472, 20, dim, state->info.status, FALSE);
-        return;
+        cairo_restore(cr);
     }
 
-    rounded_rect(cr, 864, 16, 400, 360, 32, card);
-    text(cr, 888, 60, 24, accent, "Music", TRUE);
-    int label_x = state->info.art ? 1012 : 888;
-    if (state->info.art)
-        draw_cover(cr, state->info.art, 888, 88, 108);
+    int size = state->info.art ? 26 + 4 * expand : 34 - 4 * expand;
+    media_label(cr, label_x, 132 + 250 * expand, size, fg, state->info.title, TRUE);
+    media_label(cr, label_x, 184 + 242 * expand, state->info.art ? 22 + 2 * expand : 26 - 2 * expand,
+                accent, state->info.artist, FALSE);
+    media_label(cr, 888, 226 + 246 * expand, 20, dim, state->info.status, FALSE);
 
-    media_label(cr, label_x, 132, state->info.art ? 26 : 34, fg, state->info.title, TRUE);
-    media_label(cr, label_x, 184, state->info.art ? 22 : 26, accent, state->info.artist, FALSE);
-    media_label(cr, 888, 226, 20, dim, state->info.status, FALSE);
-    draw_notification_list(cr, state);
+    if (expand < 1) {
+        cairo_save(cr);
+        cairo_translate(cr, 0, 248 * expand);
+        draw_notification_list(cr, state, motion, rows);
+        cairo_restore(cr);
+    }
 }
 
 static void
@@ -1721,9 +1797,8 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
 }
 
 static void
-draw_banner(cairo_t *cr, const shell_state *state)
+draw_banner(cairo_t *cr, const shell_state *state, const NotificationItem *note)
 {
-    const NotificationItem *note = &state->note.current;
     unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
     unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
@@ -1740,6 +1815,174 @@ draw_banner(cairo_t *cr, const shell_state *state)
     text(cr, 90, 76, 19, accent, *note->app ? note->app : "Notification", TRUE);
     text(cr, 90, 118, 27, fg, state->hidden ? "New notification" : note->title, TRUE);
     text(cr, 90, 154, 22, dim, state->hidden ? "Message hidden" : note->body, FALSE);
+    cairo_restore(cr);
+}
+
+static double
+progress(gint64 now, gint64 start, int milliseconds)
+{
+    if (!start)
+        return 1;
+
+    double remaining = 1 - CLAMP((now - start) / (milliseconds * 1000.0), 0.0, 1.0);
+    return 1 - remaining * remaining * remaining;
+}
+
+static void
+scale_at(cairo_t *cr, double x, double y, double scale)
+{
+    cairo_translate(cr, x, y);
+    cairo_scale(cr, scale, scale);
+    cairo_translate(cr, -x, -y);
+}
+
+static double
+overlay_position(const Motion *motion, gint64 now)
+{
+    double t = progress(now, motion->list_start, 200);
+    return motion->list_from + (motion->list_open - motion->list_from) * t;
+}
+
+static void
+update_motion(Motion *motion, const shell_state *state, cairo_surface_t *surface, gint64 now)
+{
+    int width = cairo_image_surface_get_width(surface);
+    int height = cairo_image_surface_get_height(surface);
+    if (motion->frame && (width != cairo_image_surface_get_width(motion->frame) ||
+                          height != cairo_image_surface_get_height(motion->frame) ||
+                          motion->hidden != state->hidden)) {
+        g_clear_pointer(&motion->frame, cairo_surface_destroy);
+        g_clear_pointer(&motion->outgoing, cairo_surface_destroy);
+        motion->page_start = 0;
+    }
+
+    guint day = state->page == PAGE_CALENDAR ? g_date_get_julian(&state->date) : 0;
+    if (state->list_hidden != motion->list_hidden) {
+        motion->expand_from = motion->expansion;
+        motion->expand_start = now;
+    }
+
+    double expand = progress(now, motion->expand_start, 240);
+    motion->expansion = motion->expand_from + (state->list_hidden - motion->expand_from) * expand;
+
+    gboolean page = motion->page != state->page || motion->light != state->light ||
+                    (state->page == PAGE_MEDIA && strcmp(motion->track, state->info.title)) ||
+                    (day && (day != motion->day || motion->event_offset != state->event_offset));
+    if (page && motion->frame) {
+        g_clear_pointer(&motion->outgoing, cairo_surface_destroy);
+        motion->outgoing = g_steal_pointer(&motion->frame);
+        motion->from = motion->page;
+        motion->page_start = now;
+    }
+
+    if (!motion->frame)
+        motion->frame = cairo_image_surface_create(CAIRO_FORMAT_RGB24, width, height);
+
+    if (progress(now, motion->page_start, 260) >= 1)
+        g_clear_pointer(&motion->outgoing, cairo_surface_destroy);
+
+    if (memcmp(motion->recent, state->recent, sizeof motion->recent)) {
+        memcpy(motion->previous, motion->recent, sizeof motion->previous);
+        motion->dock_start = motion->recent[0] ? now : 0;
+        memcpy(motion->recent, state->recent, sizeof motion->recent);
+    }
+
+    if (state->list_open != motion->list_open) {
+        motion->list_from = overlay_position(motion, now);
+        motion->list_start = now;
+        motion->list_open = state->list_open;
+    }
+
+    gboolean changed = state->note.count != motion->rows.count;
+    for (guint i = 0; i < state->note.count; i++) {
+        if (state->note.items[i].serial != motion->rows.items[i].serial)
+            changed = TRUE;
+    }
+
+    if (changed) {
+        motion->old_rows = motion->rows;
+        motion->rows = state->note;
+        motion->rows_start = now;
+    }
+
+    NotificationItem banner = { 0 };
+    if (banner_visible(state))
+        banner = state->note.current;
+
+    if (banner.serial != motion->banner.serial) {
+        motion->leaving = motion->banner;
+        motion->banner = banner;
+        motion->banner_start = now;
+    }
+
+    if (page || motion->pressed != state->pressed) {
+        motion->pressed = state->pressed;
+        motion->press_start = now;
+    }
+
+    if (state->page == PAGE_MEDIA)
+        g_strlcpy(motion->track, state->info.title, sizeof motion->track);
+
+    motion->day = day;
+    motion->event_offset = state->event_offset;
+    motion->page = state->page;
+    motion->light = state->light;
+    motion->hidden = state->hidden;
+    motion->list_hidden = state->list_hidden;
+}
+
+static void
+paint_layer(cairo_t *cr, double opacity)
+{
+    cairo_pop_group_to_source(cr);
+    cairo_paint_with_alpha(cr, opacity);
+}
+
+static void
+animate_banner(cairo_t *cr, const shell_state *state, const NotificationItem *item,
+               double offset, double opacity)
+{
+    if (!item->serial || opacity <= 0)
+        return;
+
+    cairo_save(cr);
+    cairo_translate(cr, 0, offset);
+    cairo_rectangle(cr, 44, 32, 690, 160);
+    cairo_clip(cr);
+    if (opacity < 1)
+        cairo_push_group(cr);
+
+    draw_banner(cr, state, item);
+    if (opacity < 1)
+        paint_layer(cr, opacity);
+
+    cairo_restore(cr);
+}
+
+static void
+animated_button(cairo_t *cr, const shell_state *state, const Motion *motion, int index, gint64 now)
+{
+    const shell_button *b = get_button(state->page, index);
+    cairo_save(cr);
+    if (index > 0 && index <= (int)G_N_ELEMENTS(state->recent) &&
+        motion->previous[index - 1] != state->recent[index - 1]) {
+        double t = progress(now, motion->dock_start, 190);
+        scale_at(cr, b->x + b->w / 2, b->y + b->h / 2, 0.72 + 0.28 * t);
+        cairo_translate(cr, 0, 10 * (1 - t));
+    }
+
+    if (state->page == PAGE_HOME && index >= FIRST_ROW)
+        cairo_translate(cr, 0, 248 * (motion->expansion - state->list_hidden));
+
+    if (index == state->pressed) {
+        int y = b->y + b->h / 2;
+        if (state->page == PAGE_HOME && state->list_hidden && index >= FIRST_ROW)
+            y += 248;
+
+        scale_at(cr, b->x + b->w / 2, y, 1 - 0.08 * progress(now, motion->press_start, 90));
+    }
+
+    draw_button(cr, state, index);
     cairo_restore(cr);
 }
 
@@ -1810,56 +2053,148 @@ shell_render(Shell *shell, cairo_surface_t *surface)
     g_mutex_unlock(&shell->lock);
 
     music_snapshot(state.music, &state.info);
-    cairo_t *cr = cairo_create(surface);
-    cairo_scale(cr, cairo_image_surface_get_width(surface) / (double)SHELL_WIDTH,
-                cairo_image_surface_get_height(surface) / (double)SHELL_HEIGHT);
+    Motion *motion = &shell->motion;
+    gint64 now = g_get_monotonic_time();
+    update_motion(motion, &state, surface, now);
+    double sx = cairo_image_surface_get_width(surface) / (double)SHELL_WIDTH;
+    double sy = cairo_image_surface_get_height(surface) / (double)SHELL_HEIGHT;
+    double t = progress(now, motion->page_start, 260);
+    double remaining = 1 - t;
+    double rows = progress(now, motion->rows_start, 180);
+    gboolean map = (motion->from == PAGE_HOME && state.page == PAGE_NAVIGATION) ||
+                   (motion->from == PAGE_NAVIGATION && state.page == PAGE_HOME);
+    cairo_t *cr = cairo_create(motion->frame);
+    cairo_scale(cr, sx, sy);
     set_color(cr, state.light ? LIGHT_BG : COLOR_BG);
     cairo_paint(cr);
+    cairo_save(cr);
+    cairo_rectangle(cr, 0, 0, SHELL_WIDTH, 634);
+    cairo_clip(cr);
 
-    switch (state.page) {
-    case PAGE_HOME:
-        draw_home(cr, &state);
-        break;
-    case PAGE_MEDIA:
-        draw_media(cr, &state);
-        break;
-    case PAGE_DRAWER:
-        break;
-    case PAGE_BATTERY:
-        draw_power(cr, &state);
-        break;
-    case PAGE_NAVIGATION:
-        draw_map(cr, &state, 16, 16, 1248, 608);
-        break;
-    case PAGE_TELEPHONY:
-    case PAGE_CONFIRM:
-    case PAGE_RING:
-    case PAGE_LINE:
-        draw_telephony(cr, &state);
-        break;
-    case PAGE_CALENDAR:
-        draw_calendar(cr, &state);
-        break;
-    case PAGE_WEATHER:
-        draw_weather(cr, &state);
-        break;
-    case PAGE_SETTINGS:
-        draw_settings(cr, &state);
-        break;
+    if (map && t < 1) {
+        double shift = 416 * (state.page == PAGE_HOME ? remaining : t);
+        draw_map(cr, &state, 16, 16, 832 + (int)shift, 608);
+        cairo_translate(cr, shift, 0);
+        draw_sidebar(cr, &state, motion, rows);
+        state.page = PAGE_HOME;
+        for (int i = FIRST_ROW; i < button_count(PAGE_HOME); i++)
+            animated_button(cr, &state, motion, i, now);
+
+        state.page = motion->page;
+    } else {
+        if (state.page == PAGE_DRAWER) {
+            cairo_translate(cr, 0, remaining * 85);
+            scale_at(cr, 640, 320, 1 - remaining * 0.09);
+        } else if (motion->from != state.page) {
+            cairo_translate(cr, 0, remaining * 26);
+            scale_at(cr, 640, 320, 1 - remaining * 0.035);
+        }
+
+        switch (state.page) {
+        case PAGE_HOME:
+            draw_map(cr, &state, 16, 16, 832, 608);
+            draw_sidebar(cr, &state, motion, rows);
+            break;
+        case PAGE_MEDIA:
+            draw_media(cr, &state);
+            break;
+        case PAGE_DRAWER:
+            break;
+        case PAGE_BATTERY:
+            draw_power(cr, &state);
+            break;
+        case PAGE_NAVIGATION:
+            draw_map(cr, &state, 16, 16, 1248, 608);
+            break;
+        case PAGE_TELEPHONY:
+        case PAGE_CONFIRM:
+        case PAGE_RING:
+        case PAGE_LINE:
+            draw_telephony(cr, &state);
+            break;
+        case PAGE_CALENDAR:
+            draw_calendar(cr, &state);
+            break;
+        case PAGE_WEATHER:
+            draw_weather(cr, &state);
+            break;
+        case PAGE_SETTINGS:
+            draw_settings(cr, &state);
+            break;
+        }
+
+        for (int i = FIRST_ROW; i < button_count(state.page); i++) {
+            cairo_save(cr);
+            if (state.page == PAGE_DRAWER && t < 1) {
+                const shell_button *b = get_button(state.page, i);
+                double delay = (i - FIRST_ROW) * 5500;
+                double p = progress(now, motion->page_start + (gint64)delay, 220);
+                scale_at(cr, b->x + b->w / 2, b->y + b->h / 2, 0.8 + 0.2 * p);
+            }
+
+            animated_button(cr, &state, motion, i, now);
+            cairo_restore(cr);
+        }
     }
 
-    for (int i = 0; i < button_count(state.page); i++)
-        draw_button(cr, &state, i);
-
-    if (state.list_open) {
-        cairo_set_source_rgba(cr, 0, 0, 0, 0.38);
+    cairo_restore(cr);
+    if (motion->outgoing && !map) {
+        cairo_save(cr);
         cairo_rectangle(cr, 0, 0, SHELL_WIDTH, 634);
-        cairo_fill(cr);
-        draw_notification_list(cr, &state);
+        cairo_clip(cr);
+        if (motion->from == PAGE_DRAWER) {
+            cairo_translate(cr, 0, t * 90);
+            scale_at(cr, 640, 320, 1 - t * 0.08);
+        } else if (motion->from != state.page) {
+            cairo_translate(cr, 0, -24 * t);
+        }
+
+        cairo_scale(cr, 1 / sx, 1 / sy);
+        cairo_set_source_surface(cr, motion->outgoing, 0, 0);
+        cairo_paint_with_alpha(cr, remaining);
+        cairo_restore(cr);
     }
 
-    if (banner_visible(&state))
-        draw_banner(cr, &state);
+    cairo_destroy(cr);
+    cr = cairo_create(surface);
+    cairo_set_source_surface(cr, motion->frame, 0, 0);
+    cairo_paint(cr);
+    cairo_scale(cr, sx, sy);
+
+    for (int i = 0; i < FIRST_ROW; i++)
+        animated_button(cr, &state, motion, i, now);
+
+    double overlay = overlay_position(motion, now);
+    if (overlay > 0) {
+        cairo_save(cr);
+        cairo_set_source_rgba(cr, 0, 0, 0, 0.38 * overlay);
+        cairo_rectangle(cr, 0, 0, SHELL_WIDTH, 634);
+        cairo_clip(cr);
+        cairo_paint(cr);
+        cairo_translate(cr, 0, (1 - overlay) * 42);
+        scale_at(cr, 1080, 624, 0.92 + 0.08 * overlay);
+        cairo_rectangle(cr, 864, 392, 400, 232);
+        cairo_clip(cr);
+        if (overlay < 1)
+            cairo_push_group(cr);
+
+        draw_notification_list(cr, &state, motion, rows);
+        if (overlay < 1)
+            paint_layer(cr, overlay);
+
+        cairo_restore(cr);
+    }
+
+    double enter = progress(now, motion->banner_start, 230);
+    double leave = progress(now, motion->banner_start, 155);
+    if (motion->banner.serial) {
+        g_mutex_lock(&shell->lock);
+        live->banner_y = 38 + (enter - 1) * 76;
+        g_mutex_unlock(&shell->lock);
+    }
+
+    animate_banner(cr, &state, &motion->leaving, -62 * leave, 1 - leave);
+    animate_banner(cr, &state, &motion->banner, (enter - 1) * 76, enter);
 
     cairo_destroy(cr);
     cairo_surface_flush(surface);
