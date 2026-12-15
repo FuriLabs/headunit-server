@@ -44,7 +44,7 @@ android_keycode(SDL_Keycode key)
 }
 
 Preview *
-preview_new(void)
+preview_new(int width, int height)
 {
     SDL_setenv("SDL_VIDEODRIVER", "wayland", 0);
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
@@ -57,10 +57,10 @@ preview_new(void)
     }
 
     Preview *preview = g_new0(Preview, 1);
-    preview->width = SHELL_WIDTH;
-    preview->height = SHELL_HEIGHT;
+    preview->width = width;
+    preview->height = height;
     preview->window = SDL_CreateWindow("Headunit preview", SDL_WINDOWPOS_CENTERED,
-                                       SDL_WINDOWPOS_CENTERED, SHELL_WIDTH, SHELL_HEIGHT,
+                                       SDL_WINDOWPOS_CENTERED, width, height,
                                        SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     if (!preview->window)
         goto fail;
@@ -73,7 +73,7 @@ preview_new(void)
     if (SDL_RenderSetLogicalSize(preview->renderer, preview->width, preview->height) != 0)
         goto fail;
 
-    g_message("preview opened using SDL %s", SDL_GetCurrentVideoDriver());
+    g_message("preview opened at %dx%d using SDL %s", width, height, SDL_GetCurrentVideoDriver());
     return preview;
 
 fail:

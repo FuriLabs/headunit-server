@@ -14,10 +14,12 @@ typedef struct preview Preview;
 /**
  * Open a resizable SDL window using the Wayland video driver.
  *
+ * @param width Initial window width in pixels
+ * @param height Initial window height in pixels
  * @return Preview instance, or NULL on failure
  */
 Preview *
-preview_new(void);
+preview_new(int width, int height);
 
 /**
  * Destroy the window and SDL resources.

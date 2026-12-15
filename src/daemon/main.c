@@ -40,15 +40,12 @@ same_video(const headunit_video_config *a, const headunit_video_config *b)
 }
 
 static int
-run(Shell *shell, Preview *preview, Session *session, int bitrate)
+run(Shell *shell,
+    Preview *preview,
+    Session *session,
+    int bitrate,
+    headunit_video_config default_config)
 {
-    const headunit_video_config default_config = {
-        .codec = HEADUNIT_VIDEO_H264,
-        .width = SHELL_WIDTH,
-        .height = SHELL_HEIGHT,
-        .fps = 30
-    };
-
     headunit_video_config current = { 0 };
     cairo_surface_t *surface = NULL;
     Encoder *encoder = NULL;
@@ -157,6 +154,7 @@ main(int argc, char **argv)
     gboolean listen = FALSE;
     gboolean listen_any = FALSE;
     gboolean preview_enabled = FALSE;
+    gchar *resolution = NULL;
     gboolean insecure = FALSE;
     gint port = 5277;
     gint timeout_ms = 30000;
@@ -169,6 +167,7 @@ main(int argc, char **argv)
 
     GOptionEntry entries[] = {
         { "preview", 0, 0, G_OPTION_ARG_NONE, &preview_enabled, "Show a local Wayland window", NULL },
+        { "resolution", 0, 0, G_OPTION_ARG_STRING, &resolution, "Preview resolution: 480p, 720p (default) or 1080p", "MODE" },
         { "tcp-connect", 0, 0, G_OPTION_ARG_STRING, &host, "Connect to a TCP head unit", "HOST" },
         { "tcp-listen", 0, 0, G_OPTION_ARG_NONE, &listen, "Listen for a TCP head unit", NULL },
         { "listen-any", 0, 0, G_OPTION_ARG_NONE, &listen_any, "Listen on all interfaces instead of loopback", NULL },
@@ -200,6 +199,29 @@ main(int argc, char **argv)
         goto out;
     }
 
+    if (resolution && !preview_enabled) {
+        g_message("--resolution requires --preview");
+        goto out;
+    }
+
+    headunit_video_config default_config = {
+        .codec = HEADUNIT_VIDEO_H264,
+        .width = SHELL_WIDTH,
+        .height = SHELL_HEIGHT,
+        .fps = 30
+    };
+
+    if (g_strcmp0(resolution, "480p") == 0) {
+        default_config.width = 800;
+        default_config.height = 480;
+    } else if (g_strcmp0(resolution, "1080p") == 0) {
+        default_config.width = 1920;
+        default_config.height = 1080;
+    } else if (resolution && !g_str_equal(resolution, "720p")) {
+        g_message("invalid resolution, use 480p, 720p or 1080p");
+        goto out;
+    }
+
     gboolean projection = !preview_enabled || host || listen;
 
     if (projection && (!cert || !key)) {
@@ -220,7 +242,7 @@ main(int argc, char **argv)
 
     shell = shell_new();
     if (preview_enabled) {
-        preview = preview_new();
+        preview = preview_new(default_config.width, default_config.height);
         if (!preview)
             goto out;
     }
@@ -244,13 +266,14 @@ main(int argc, char **argv)
         }
     }
 
-    result = run(shell, preview, session, bitrate);
+    result = run(shell, preview, session, bitrate, default_config);
 
 out:
     session_free(session);
     preview_free(preview);
     shell_free(shell);
     g_option_context_free(options);
+    g_free(resolution);
     g_free(host);
     g_free(cert);
     g_free(key);
