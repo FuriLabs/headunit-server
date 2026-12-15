@@ -36,13 +36,15 @@ typedef enum {
     PAGE_CONFIRM,
     PAGE_LINE,
     PAGE_RING,
-    PAGE_MAP_ONLY,
+    PAGE_DRAWER,
+    PAGE_BATTERY,
     PAGE_WEATHER,
     PAGE_CALENDAR
 } shell_page;
 
 typedef enum {
-    ACTION_HOME,
+    ACTION_LAUNCHER,
+    ACTION_BATTERY,
     ACTION_MEDIA,
     ACTION_NAVIGATION,
     ACTION_SETTINGS,
@@ -79,6 +81,8 @@ typedef struct {
 
 typedef struct {
     shell_page page;
+    shell_page previous_page;
+    shell_action recent[3];
     gboolean light;
     Telephony *telephony;
     CallInfo call;
@@ -117,14 +121,24 @@ struct shell {
 };
 
 static const shell_button dock[] = {
-    { 24, 644, 155, 60, "Home", ACTION_HOME },
-    { 195, 644, 155, 60, "Media", ACTION_MEDIA },
-    { 366, 644, 190, 60, "Navigation", ACTION_NAVIGATION },
-    { 572, 644, 155, 60, "Settings", ACTION_SETTINGS },
-    { 743, 644, 164, 60, "Telephony", ACTION_TELEPHONY },
-    { 919, 644, 122, 60, "Weather", ACTION_WEATHER },
-    { 1053, 644, 60, 60, "Notifications", ACTION_NOTIFICATIONS },
-    { 1125, 644, 143, 60, "Calendar", ACTION_CALENDAR }
+    { 24, 644, 68, 60, NULL, ACTION_LAUNCHER },
+    { 498, 644, 84, 60, NULL, ACTION_NAVIGATION },
+    { 598, 644, 84, 60, NULL, ACTION_MEDIA },
+    { 698, 644, 84, 60, NULL, ACTION_TELEPHONY },
+    { 919, 644, 122, 60, NULL, ACTION_WEATHER },
+    { 1053, 644, 60, 60, NULL, ACTION_NOTIFICATIONS },
+    { 1125, 644, 143, 60, NULL, ACTION_CALENDAR }
+};
+
+static const shell_button apps[] = {
+    { 108, 94, 200, 200, NULL, ACTION_NAVIGATION },
+    { 396, 94, 200, 200, NULL, ACTION_MEDIA },
+    { 684, 94, 200, 200, NULL, ACTION_TELEPHONY },
+    { 972, 94, 200, 200, NULL, ACTION_WEATHER },
+    { 108, 346, 200, 200, NULL, ACTION_CALENDAR },
+    { 396, 346, 200, 200, NULL, ACTION_NOTIFICATIONS },
+    { 684, 346, 200, 200, NULL, ACTION_BATTERY },
+    { 972, 346, 200, 200, NULL, ACTION_SETTINGS }
 };
 
 #define GRID_X 36
@@ -186,6 +200,9 @@ static int
 page_buttons(shell_page page, const shell_button **buttons)
 {
     switch (page) {
+    case PAGE_DRAWER:
+        *buttons = apps;
+        return G_N_ELEMENTS(apps);
     case PAGE_CALENDAR:
         *buttons = calendar_buttons;
         return G_N_ELEMENTS(calendar_buttons);
@@ -345,6 +362,31 @@ move_date(shell_state *state, shell_action action)
     state->event_offset = 0;
 }
 
+static shell_action
+button_action(const shell_state *state, int index, const shell_button *button)
+{
+    if (index > 0 && index <= (int)G_N_ELEMENTS(state->recent))
+        return state->recent[index - 1];
+
+    return button->action;
+}
+
+static void
+remember_app(shell_state *state, shell_action action)
+{
+    guint i = 0;
+    while (i + 1 < G_N_ELEMENTS(state->recent) && state->recent[i] != action)
+        i++;
+
+    while (i > 0) {
+        state->recent[i] = state->recent[i - 1];
+        i--;
+    }
+
+    state->recent[0] = action;
+    state->focus = 1;
+}
+
 static void
 activate(shell_state *state, int index)
 {
@@ -370,11 +412,28 @@ activate(shell_state *state, int index)
     if (!button || !call_enabled(state, button))
         return;
 
-    if (button->action != ACTION_NOTIFICATIONS)
+    shell_action action = button_action(state, index, button);
+    if (action != ACTION_NOTIFICATIONS)
         state->list_open = FALSE;
 
-    switch (button->action) {
+    if (action != ACTION_LAUNCHER && (index < FIRST_ROW || state->page == PAGE_DRAWER)) {
+        if (state->page == PAGE_DRAWER)
+            state->page = state->previous_page;
+
+        if (action != ACTION_NOTIFICATIONS || index >= FIRST_ROW ||
+            index <= (int)G_N_ELEMENTS(state->recent))
+            remember_app(state, action);
+    }
+
+    switch (action) {
     case ACTION_NOTIFICATIONS:
+        if (index >= FIRST_ROW) {
+            if (state->page == PAGE_HOME)
+                state->list_hidden = FALSE;
+            else
+                state->list_open = TRUE;
+            break;
+        }
         if (state->page == PAGE_HOME)
             state->list_hidden = !state->list_hidden;
         else
@@ -406,7 +465,7 @@ activate(shell_state *state, int index)
         break;
     case ACTION_CANCEL:
         state->page = PAGE_TELEPHONY;
-        state->focus = PAGE_TELEPHONY;
+        state->focus = 0;
         break;
     case ACTION_DIAL:
         state->request = CALL_DIAL;
@@ -417,15 +476,25 @@ activate(shell_state *state, int index)
     case ACTION_HANGUP:
         state->request = CALL_HANGUP;
         break;
-    case ACTION_HOME:
-        state->page = state->page == PAGE_HOME ? PAGE_MAP_ONLY : PAGE_HOME;
-        state->focus = 0;
+    case ACTION_LAUNCHER:
+        if (state->page == PAGE_DRAWER) {
+            state->page = state->previous_page;
+            state->focus = 0;
+        } else {
+            state->previous_page = state->page >= PAGE_TELEPHONY && state->page <= PAGE_RING ?
+                                   call_page(&state->call) : state->page;
+            state->page = PAGE_DRAWER;
+            state->focus = FIRST_ROW;
+        }
+        break;
+    case ACTION_BATTERY:
+        state->page = PAGE_BATTERY;
         break;
     case ACTION_MEDIA:
         state->page = PAGE_MEDIA;
         break;
     case ACTION_NAVIGATION:
-        state->page = PAGE_NAVIGATION;
+        state->page = state->page == PAGE_HOME ? PAGE_NAVIGATION : PAGE_HOME;
         break;
     case ACTION_SETTINGS:
         state->page = PAGE_SETTINGS;
@@ -453,6 +522,9 @@ shell_new(void)
 {
     Shell *shell = g_new0(Shell, 1);
     g_mutex_init(&shell->lock);
+    for (guint i = 0; i < G_N_ELEMENTS(shell->state.recent); i++)
+        shell->state.recent[i] = dock[i + 1].action;
+
     shell->state.telephony = telephony_new();
     shell->state.battery = battery_new();
     shell->state.calendar = calendar_new();
@@ -488,6 +560,12 @@ shell_set_status(Shell *shell, const char *status)
     g_mutex_unlock(&shell->lock);
 }
 
+static gboolean
+banner_visible(const shell_state *state)
+{
+    return state->note.banner && (state->page < PAGE_TELEPHONY || state->page > PAGE_RING);
+}
+
 static int
 notification_hit(int x, int y)
 {
@@ -507,12 +585,15 @@ shell_touch(Shell *shell, headunit_touch_action action, int x, int y)
     shell_state *state = &shell->state;
     gboolean visible = state->list_open || (state->page == PAGE_HOME && !state->list_hidden);
     int target = visible ? notification_hit(x, y) : 0;
+    if (banner_visible(state) && x >= 48 && x < 728 && y >= 38 && y < 180)
+        target = -1;
 
     if (action == HEADUNIT_TOUCH_DOWN) {
         state->dismiss_target = 0;
         if (target && state->note.count && target <= (int)state->note.count + 1) {
             state->dismiss_target = target;
-            state->dismiss_serial = state->note.items[target == 1 ? 0 : target - 2].serial;
+            state->dismiss_serial = target < 0 ? state->note.current.serial :
+                                    state->note.items[target == 1 ? 0 : target - 2].serial;
             state->tracking = FALSE;
             state->pressed = -1;
         }
@@ -569,7 +650,7 @@ shell_touch(Shell *shell, headunit_touch_action action, int x, int y)
         } else if (state->dragging || ABS(delta) >= 10) {
             state->dragging = TRUE;
             state->pressed = -1;
-            state->focus = PAGE_TELEPHONY;
+            state->focus = 0;
             state->scroll = CLAMP(state->drag_scroll + delta, 0, scroll_limit(state));
         }
 
@@ -597,7 +678,7 @@ shell_scroll(Shell *shell, int rows)
     if (state->page == PAGE_TELEPHONY) {
         state->tracking = FALSE;
         state->pressed = -1;
-        state->focus = PAGE_TELEPHONY;
+        state->focus = 0;
         state->scroll = CLAMP(state->scroll + rows * ROW_HEIGHT, 0, scroll_limit(state));
     }
 
@@ -622,6 +703,19 @@ shell_key(Shell *shell, uint32_t keycode, int down)
     if (state->list_open && keycode >= 19 && keycode <= 22)
         state->list_open = FALSE;
 
+    if (state->page == PAGE_DRAWER && state->focus >= FIRST_ROW &&
+        (keycode == 19 || keycode == 20)) {
+        int row = (state->focus - FIRST_ROW) / 4;
+        if (keycode == 20 && row == 1)
+            state->focus = 0;
+        else
+            state->focus += row ? -4 : 4;
+
+        state->pressed = -1;
+        g_mutex_unlock(&shell->lock);
+        return;
+    }
+
     int count = button_count(state->page);
     if (state->page == PAGE_CALENDAR && state->event_count <= AGENDA_ROWS)
         count -= 2;
@@ -644,7 +738,7 @@ shell_key(Shell *shell, uint32_t keycode, int down)
 
     if (state->page == PAGE_TELEPHONY && state->focus >= FIRST_ROW &&
         (keycode == 21 || keycode == 22))
-        state->focus = PAGE_TELEPHONY;
+        state->focus = 0;
 
     switch (keycode) {
     case 85:
@@ -666,8 +760,13 @@ shell_key(Shell *shell, uint32_t keycode, int down)
         activate(state, 0);
         break;
     case 4: /* Back */
+        if (state->page == PAGE_DRAWER) {
+            activate(state, 0);
+            break;
+        }
+
         state->page = state->page == PAGE_CONFIRM ? PAGE_TELEPHONY : PAGE_HOME;
-        state->focus = state->page;
+        state->focus = 0;
         break;
     case 19: /* Up */
     case 21: /* Left */
@@ -1400,6 +1499,122 @@ draw_bell(cairo_t *cr, unsigned fg, unsigned fill, gboolean recent)
 }
 
 static void
+draw_app_icon(cairo_t *cr, const shell_state *state, shell_action action, unsigned fg, unsigned fill)
+{
+    set_color(cr, fg);
+    cairo_set_line_width(cr, 3);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+
+    switch (action) {
+    case ACTION_LAUNCHER:
+        for (int y = -12; y <= 12; y += 12) {
+            for (int x = -12; x <= 12; x += 12) {
+                cairo_arc(cr, x, y, 4.5, 0, 2 * G_PI);
+                cairo_fill(cr);
+            }
+        }
+
+        break;
+    case ACTION_NAVIGATION:
+        cairo_move_to(cr, 0, -18);
+        cairo_line_to(cr, 16, 16);
+        cairo_line_to(cr, 0, 9);
+        cairo_line_to(cr, -16, 16);
+        cairo_close_path(cr);
+        cairo_fill(cr);
+        break;
+    case ACTION_MEDIA:
+        cairo_move_to(cr, -9, 10);
+        cairo_line_to(cr, -9, -11);
+        cairo_line_to(cr, 13, -16);
+        cairo_line_to(cr, 13, 6);
+        cairo_stroke(cr);
+        cairo_move_to(cr, -9, -7);
+        cairo_line_to(cr, 13, -12);
+        cairo_stroke(cr);
+        rounded_rect(cr, -18, 6, 11, 10, 5, fg);
+        rounded_rect(cr, 4, 2, 11, 10, 5, fg);
+        break;
+    case ACTION_TELEPHONY:
+        cairo_move_to(cr, -16, -13);
+        cairo_curve_to(cr, -17, -6, 4, 18, 13, 16);
+        cairo_line_to(cr, 17, 10);
+        cairo_line_to(cr, 8, 4);
+        cairo_line_to(cr, 4, 7);
+        cairo_curve_to(cr, 0, 5, -5, 0, -7, -4);
+        cairo_line_to(cr, -4, -8);
+        cairo_line_to(cr, -10, -17);
+        cairo_close_path(cr);
+        cairo_fill_preserve(cr);
+        cairo_stroke(cr);
+        break;
+    case ACTION_WEATHER:
+        weather_icon(cr, "weather-few-clouds", 0, 0, 40, fg);
+        break;
+    case ACTION_NOTIFICATIONS:
+        draw_bell(cr, fg, fill, state->note.count > 0);
+        break;
+    case ACTION_CALENDAR:
+        rounded_path(cr, -15, -13, 30, 29, 5);
+        cairo_move_to(cr, -15, -5);
+        cairo_line_to(cr, 15, -5);
+        for (int x = -8; x <= 8; x += 16) {
+            cairo_move_to(cr, x, -17);
+            cairo_line_to(cr, x, -10);
+        }
+        cairo_stroke(cr);
+        for (int x = -8; x <= 8; x += 8)
+            rounded_rect(cr, x - 2, 3, 4, 4, 1, fg);
+        break;
+    case ACTION_BATTERY:
+        rounded_path(cr, -17, -10, 30, 20, 4);
+        cairo_stroke(cr);
+        rounded_rect(cr, 16, -5, 3, 10, 1, fg);
+        rounded_rect(cr, -13, -6, 16, 12, 1, fg);
+        break;
+    case ACTION_SETTINGS:
+        for (int i = 0; i < 8; i++) {
+            rounded_rect(cr, -3, -18, 6, 9, 1.5, fg);
+            cairo_rotate(cr, G_PI / 4);
+        }
+
+        cairo_arc(cr, 0, 0, 14, 0, 2 * G_PI);
+        cairo_fill(cr);
+        set_color(cr, fill);
+        cairo_arc(cr, 0, 0, 6, 0, 2 * G_PI);
+        cairo_fill(cr);
+        break;
+    default:
+        break;
+    }
+}
+
+static void
+draw_power(cairo_t *cr, const shell_state *state)
+{
+    BatteryInfo info = battery_get_info(state->battery);
+    unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
+    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    char level[16] = "—";
+    if (info.available)
+        g_snprintf(level, sizeof level, "%d%%", info.percentage);
+
+    rounded_rect(cr, 16, 16, 1248, 608, 32, state->light ? LIGHT_CARD : COLOR_CARD);
+    set_color(cr, accent);
+    cairo_set_line_width(cr, 8);
+    rounded_path(cr, 530, 142, 210, 104, 18);
+    cairo_stroke(cr);
+    rounded_rect(cr, 752, 174, 12, 40, 5, accent);
+    if (info.available && info.percentage)
+        rounded_rect(cr, 542, 154, 1.86 * info.percentage, 80, MIN(6, 0.93 * info.percentage), accent);
+
+    center_text(cr, 640, 340, 76, fg, level);
+    center_text(cr, 640, 432, 32, accent, !info.available ? "Battery unavailable" :
+                info.charging ? "Charging" : "Not charging");
+}
+
+static void
 draw_button(cairo_t *cr, const shell_state *state, int index)
 {
     const shell_button *b = get_button(state->page, index);
@@ -1422,18 +1637,32 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
             fg = state->light ? LIGHT_DIM : COLOR_DIM;
     }
 
-    int active = state->page == PAGE_CALENDAR ? (int)G_N_ELEMENTS(dock) - 1 :
-                 state->page == PAGE_WEATHER ? (int)G_N_ELEMENTS(dock) - 3 :
-                 state->page == PAGE_MAP_ONLY ? PAGE_HOME :
-                 state->page >= PAGE_TELEPHONY ? PAGE_TELEPHONY : state->page;
-
-    gboolean selected = index == active;
-    if (b->action == ACTION_NOTIFICATIONS)
-        selected = state->page == PAGE_HOME ? !state->list_hidden : state->list_open;
+    shell_action action = button_action(state, index, b);
+    gboolean tile = state->page == PAGE_DRAWER && index >= FIRST_ROW;
+    gboolean selected = FALSE;
+    if (index < FIRST_ROW)
+        selected = (action == ACTION_LAUNCHER && state->page == PAGE_DRAWER) ||
+                   (action == ACTION_NAVIGATION && (state->page == PAGE_HOME || state->page == PAGE_NAVIGATION)) ||
+                   (action == ACTION_MEDIA && state->page == PAGE_MEDIA) ||
+                   (action == ACTION_SETTINGS && state->page == PAGE_SETTINGS) ||
+                   (action == ACTION_BATTERY && state->page == PAGE_BATTERY) ||
+                   (action == ACTION_TELEPHONY && state->page >= PAGE_TELEPHONY && state->page <= PAGE_RING) ||
+                   (action == ACTION_WEATHER && state->page == PAGE_WEATHER) ||
+                   (action == ACTION_CALENDAR && state->page == PAGE_CALENDAR) ||
+                   (action == ACTION_NOTIFICATIONS && (state->page == PAGE_HOME ? !state->list_hidden : state->list_open));
 
     gboolean control = b->action >= ACTION_PREVIOUS && b->action <= ACTION_NEXT;
     gboolean primary = selected || b->action == ACTION_PLAY;
-    int radius = b->h / 2;
+    int radius = tile ? 54 : action == ACTION_LAUNCHER ? 20 : b->h / 2;
+    if (tile) {
+        static const unsigned colors[] = {
+            0x2669cc, 0xac427e, 0x11805e, 0x356797,
+            0x6955ba, 0xb44c34, 0x157477, 0x495d74
+        };
+
+        fill = colors[index - FIRST_ROW];
+        fg = 0xffffff;
+    }
 
     if (primary || index == state->pressed) {
         fill = accent;
@@ -1458,7 +1687,11 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
     cairo_translate(cr, b->x + b->w / 2, b->y + b->h / 2);
     set_color(cr, fg);
 
-    if (b->action == ACTION_CALENDAR) {
+    if (tile || (index >= 0 && index <= (int)G_N_ELEMENTS(state->recent))) {
+        if (tile)
+            cairo_scale(cr, 2.6, 2.6);
+        draw_app_icon(cr, state, action, fg, fill);
+    } else if (b->action == ACTION_CALENDAR) {
         draw_battery_clock(cr, state, fg);
     } else if (b->action >= ACTION_MONTH_PREV && b->action <= ACTION_DAY_NEXT) {
         gboolean prev = b->action == ACTION_MONTH_PREV || b->action == ACTION_DAY_PREV;
@@ -1471,7 +1704,7 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
             weather_icon(cr, w->icon, -35, 0, 32, fg);
             center_text(cr, 15, 0, 18, fg, w->temperature);
         } else {
-            center_text(cr, 0, 0, 20, fg, "Weather");
+            draw_app_icon(cr, state, ACTION_WEATHER, fg, fill);
         }
     } else if (control) {
         transport(cr, b->action, state->info.playing);
@@ -1532,11 +1765,11 @@ shell_render(Shell *shell, cairo_surface_t *surface)
         if (revision != live->contacts.revision || !live->contacts.total) {
             live->tracking = FALSE;
             if (live->focus >= FIRST_ROW)
-                live->focus = PAGE_TELEPHONY;
+                live->focus = 0;
 
             if (live->page == PAGE_CONFIRM) {
                 live->page = PAGE_TELEPHONY;
-                live->focus = PAGE_TELEPHONY;
+                live->focus = 0;
                 live->pressed = -1;
             } else if (live->pressed >= (int)G_N_ELEMENTS(dock)) {
                 live->pressed = -1;
@@ -1560,7 +1793,7 @@ shell_render(Shell *shell, cairo_surface_t *surface)
         live->list_open = FALSE;
         live->page = target;
         live->pressed = -1;
-        live->focus = PAGE_TELEPHONY;
+        live->focus = 0;
     }
 
     if (live->page == PAGE_CALENDAR) {
@@ -1590,7 +1823,11 @@ shell_render(Shell *shell, cairo_surface_t *surface)
     case PAGE_MEDIA:
         draw_media(cr, &state);
         break;
-    case PAGE_MAP_ONLY:
+    case PAGE_DRAWER:
+        break;
+    case PAGE_BATTERY:
+        draw_power(cr, &state);
+        break;
     case PAGE_NAVIGATION:
         draw_map(cr, &state, 16, 16, 1248, 608);
         break;
@@ -1621,8 +1858,7 @@ shell_render(Shell *shell, cairo_surface_t *surface)
         draw_notification_list(cr, &state);
     }
 
-    if ((state.page < PAGE_TELEPHONY || state.page == PAGE_WEATHER || state.page == PAGE_CALENDAR) &&
-        state.note.banner)
+    if (banner_visible(&state))
         draw_banner(cr, &state);
 
     cairo_destroy(cr);
