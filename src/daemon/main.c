@@ -101,17 +101,20 @@ run(Shell *shell,
             force_idr = TRUE;
         }
 
-        shell_render(shell, surface);
-        if (preview && !preview_draw(preview, surface)) {
+        const cairo_region_t *damage = shell_render(shell, surface);
+        if (preview && !preview_draw(preview, surface, damage)) {
             result = EXIT_FAILURE;
             break;
         }
+
+        if (!ready)
+            force_idr = TRUE;
 
         if (ready) {
             const uint8_t *data;
             size_t len;
             force_idr = force_idr || keyframe;
-            if (!encoder_encode(encoder, surface, force_idr, &data, &len)) {
+            if (!encoder_encode(encoder, surface, damage, force_idr, &data, &len)) {
                 g_warning("could not encode video frame");
                 result = EXIT_FAILURE;
                 break;

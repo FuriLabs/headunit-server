@@ -12,6 +12,11 @@ draw_map(cairo_t *cr, const shell_state *state, int x, int y, int w, int h)
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    double left, top, right, bottom;
+    cairo_clip_extents(cr, &left, &top, &right, &bottom);
+    if (left >= x + w || right <= x || top >= y + h || bottom <= y)
+        return;
+
     int cx = x + w / 2;
     int cy = y + h / 2;
 
@@ -185,7 +190,14 @@ draw_sidebar(cairo_t *cr, const shell_state *state, const Motion *motion, double
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
     unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
 
+    double left, top, right, bottom;
+    cairo_clip_extents(cr, &left, &top, &right, &bottom);
     double expand = motion->expansion;
+    if (expand == 0 && top >= 376) {
+        draw_notification_list(cr, state, motion, rows);
+        return;
+    }
+
     rounded_rect(cr, 864, 16, 400, 360 + 248 * expand, 32, card);
     text(cr, 888, 60, 24, accent, "Music", TRUE);
     double reveal = MAX(0.0, 2 * expand - 1);
@@ -213,7 +225,7 @@ draw_sidebar(cairo_t *cr, const shell_state *state, const Motion *motion, double
                 accent, state->info.artist, FALSE);
     media_label(cr, 888, 226 + 246 * expand, 20, dim, state->info.status, FALSE);
 
-    if (expand < 1) {
+    if (expand < 1 && bottom > 392) {
         cairo_save(cr);
         cairo_translate(cr, 0, 248 * expand);
         draw_notification_list(cr, state, motion, rows);
@@ -572,4 +584,162 @@ render_page(cairo_t *cr, const shell_state *state, const Motion *motion, double 
         draw_settings(cr, state);
         break;
     }
+}
+
+static void
+invalidate(cairo_region_t *region, cairo_surface_t *surface, int x, int y, int w, int h)
+{
+    int width = cairo_image_surface_get_width(surface);
+    int height = cairo_image_surface_get_height(surface);
+
+    int left = x * width / SHELL_WIDTH & ~1;
+    int top = y * height / SHELL_HEIGHT & ~1;
+    int right = ((x + w) * width + SHELL_WIDTH - 1) / SHELL_WIDTH;
+    int bottom = ((y + h) * height + SHELL_HEIGHT - 1) / SHELL_HEIGHT;
+    cairo_rectangle_int_t rect = {
+        left, top, MIN(width, (right + 1) & ~1) - left, MIN(height, (bottom + 1) & ~1) - top
+    };
+
+    cairo_region_union_rectangle(region, &rect);
+}
+
+static gboolean
+moving(gint64 last, gint64 start, int duration)
+{
+    /* Include the first settled frame even after a missed deadline. */
+    return start && last < start + duration * 1000;
+}
+
+static gboolean
+music_changed(const MusicInfo *a, const MusicInfo *b)
+{
+    return a->art != b->art || a->playing != b->playing || strcmp(a->title, b->title) ||
+           strcmp(a->artist, b->artist) || strcmp(a->status, b->status);
+}
+
+void
+damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, gint64 now)
+{
+    Damage *cache = &shell->damage;
+    const Motion *motion = &shell->motion;
+    const shell_state *old = &cache->previous;
+    const WeatherInfo *weather = weather_get_info(state->weather);
+    BatteryInfo battery = battery_get_info(state->battery);
+    g_autoptr(GDateTime) time = g_date_time_new_now_local();
+    int minute = g_date_time_get_hour(time) * 60 + g_date_time_get_minute(time);
+    int today = g_date_time_get_day_of_year(time);
+    gboolean power = battery.available != cache->battery.available ||
+                     battery.percentage != cache->battery.percentage ||
+                     battery.charging != cache->battery.charging;
+    gboolean forecast = memcmp(weather, &cache->weather, sizeof *weather) != 0;
+    gboolean press = moving(cache->last, motion->press_start, 90) && state->pressed >= 0;
+    gboolean input = old->pressed != state->pressed || old->focus != state->focus || press;
+    gboolean rows = moving(cache->last, motion->rows_start, 180) ||
+                    state->note.highlight != old->note.highlight;
+    gboolean bell = !!state->note.count != !!old->note.count;
+    gboolean full = cache->target != surface || motion->page_start == now || state->hidden != old->hidden ||
+                    state->light != old->light || state->page != old->page;
+    gboolean page = full || moving(cache->last, motion->page_start, 260);
+
+    if (!cache->page || !cairo_region_is_empty(cache->page)) {
+        g_clear_pointer(&cache->page, cairo_region_destroy);
+        cache->page = cairo_region_create();
+    }
+
+    if (!cache->output || !cairo_region_is_empty(cache->output)) {
+        g_clear_pointer(&cache->output, cairo_region_destroy);
+        cache->output = cairo_region_create();
+    }
+
+    if (input && (old->pressed >= FIRST_ROW || state->pressed >= FIRST_ROW ||
+                  old->focus >= FIRST_ROW || state->focus >= FIRST_ROW)) {
+        if (state->page == PAGE_HOME)
+            invalidate(cache->page, surface, 856, 0, 424, 634);
+        else
+            page = TRUE;
+    }
+
+    switch (state->page) {
+    case PAGE_HOME:
+        if (moving(cache->last, motion->expand_start, 240))
+            invalidate(cache->page, surface, 856, 0, 424, 634);
+        else if (music_changed(&state->info, &old->info))
+            invalidate(cache->page, surface, 856, 0, 424, state->list_hidden ? 634 : 384);
+
+        if (rows && !state->list_hidden)
+            invalidate(cache->page, surface, 856, 384, 424, 250);
+        break;
+    case PAGE_MEDIA:
+        page |= music_changed(&state->info, &old->info);
+        break;
+    case PAGE_TELEPHONY:
+    case PAGE_CONFIRM:
+    case PAGE_LINE:
+    case PAGE_RING:
+        page |= state->scroll != old->scroll || state->request != old->request ||
+                memcmp(&state->call, &old->call, sizeof state->call) ||
+                memcmp(&state->contacts, &old->contacts, sizeof state->contacts) ||
+                memcmp(&state->selected, &old->selected, sizeof state->selected);
+        break;
+    case PAGE_CALENDAR:
+        page |= cache->today != today || cache->month != (guintptr)state->month ||
+                state->event_count != old->event_count;
+        break;
+    case PAGE_SETTINGS:
+        page |= strcmp(old->status, state->status) != 0;
+        break;
+    case PAGE_WEATHER:
+        page |= forecast;
+        break;
+    case PAGE_BATTERY:
+        page |= power;
+        break;
+    case PAGE_DRAWER:
+        page |= bell;
+        break;
+    case PAGE_NAVIGATION:
+        break;
+    }
+
+    if (page)
+        invalidate(cache->page, surface, 0, 0, SHELL_WIDTH, full ? SHELL_HEIGHT : 634);
+
+    cairo_region_union(cache->output, cache->page);
+    if (input || bell || state->list_open != old->list_open || state->list_hidden != old->list_hidden ||
+        moving(cache->last, motion->dock_start, 190))
+        invalidate(cache->output, surface, 0, 636, SHELL_WIDTH, 84);
+
+    if (power || minute != cache->minute)
+        invalidate(cache->output, surface, 1118, 636, 162, 84);
+
+    if (forecast)
+        invalidate(cache->output, surface, 912, 636, 136, 84);
+
+    if (moving(cache->last, motion->list_start, 200))
+        invalidate(cache->output, surface, 0, 0, SHELL_WIDTH, 634);
+    else if (state->list_open && rows)
+        invalidate(cache->output, surface, 856, 384, 424, 250);
+
+    if (moving(cache->last, motion->banner_start, 230))
+        invalidate(cache->output, surface, 40, 0, 700, 196);
+
+    if (cache->target != surface) {
+        g_clear_pointer(&cache->target, cairo_surface_destroy);
+        cache->target = cairo_surface_reference(surface);
+    }
+
+    if (old->info.art != state->info.art) {
+        if (old->info.art)
+            cairo_surface_destroy(old->info.art);
+        if (state->info.art)
+            cairo_surface_reference(state->info.art);
+    }
+
+    cache->previous = *state;
+    cache->weather = *weather;
+    cache->battery = battery;
+    cache->minute = minute;
+    cache->today = today;
+    cache->month = (guintptr)state->month;
+    cache->last = now;
 }

@@ -417,6 +417,10 @@ shell_free(Shell *shell)
     if (!shell)
         return;
 
+    g_clear_pointer(&shell->damage.target, cairo_surface_destroy);
+    g_clear_pointer(&shell->damage.previous.info.art, cairo_surface_destroy);
+    g_clear_pointer(&shell->damage.page, cairo_region_destroy);
+    g_clear_pointer(&shell->damage.output, cairo_region_destroy);
     g_clear_pointer(&shell->motion.frame, cairo_surface_destroy);
     g_clear_pointer(&shell->motion.outgoing, cairo_surface_destroy);
     notifications_free(shell->state.notifications);
@@ -664,7 +668,7 @@ shell_key(Shell *shell, uint32_t keycode, int down)
     g_mutex_unlock(&shell->lock);
 }
 
-void
+const cairo_region_t *
 shell_render(Shell *shell, cairo_surface_t *surface)
 {
     g_mutex_lock(&shell->lock);
@@ -732,4 +736,5 @@ shell_render(Shell *shell, cairo_surface_t *surface)
 
     music_snapshot(state.music, &state.info);
     animation_render(shell, &state, surface);
+    return shell->damage.output;
 }

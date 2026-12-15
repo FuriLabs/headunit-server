@@ -44,9 +44,10 @@ preview_poll(Preview *preview, Shell *shell);
  *
  * @param preview Preview instance
  * @param surface RGB24 image surface
+ * @param damage Changed pixel rectangles, or NULL for a full upload
  * @return TRUE on success, FALSE on failure
  */
 gboolean
-preview_draw(Preview *preview, cairo_surface_t *surface);
+preview_draw(Preview *preview, cairo_surface_t *surface, const cairo_region_t *damage);
 
 #endif

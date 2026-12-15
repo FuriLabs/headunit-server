@@ -37,13 +37,18 @@ encoder_free(Encoder *encoder);
  *
  * @param encoder Encoder instance
  * @param surface RGB24 image surface matching the encoder dimensions
+ * @param damage Changed pixel rectangles, or NULL for a full conversion
  * @param keyframe Request an IDR frame
  * @param data Output pointer to borrowed encoded data
  * @param len Output length in bytes
  * @return TRUE on success, FALSE on failure
  */
 gboolean
-encoder_encode(Encoder *encoder, cairo_surface_t *surface, gboolean keyframe,
-               const uint8_t **data, size_t *len);
+encoder_encode(Encoder *encoder,
+               cairo_surface_t *surface,
+               const cairo_region_t *damage,
+               gboolean keyframe,
+               const uint8_t **data,
+               size_t *len);
 
 #endif

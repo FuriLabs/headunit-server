@@ -34,9 +34,10 @@ shell_free(Shell *shell);
  * Render the shell into an RGB24 image surface of any supported size.
  *
  * @param shell Shell instance
- * @param surface Destination RGB24 image surface
+ * @param surface Destination RGB24 surface retained unchanged between frames
+ * @return Borrowed pixel damage valid until the next render or shell destruction
  */
-void
+const cairo_region_t *
 shell_render(Shell *shell, cairo_surface_t *surface);
 
 /**

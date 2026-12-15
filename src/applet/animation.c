@@ -174,20 +174,29 @@ animated_button(cairo_t *cr, const shell_state *state, const Motion *motion, int
     cairo_restore(cr);
 }
 
-void
-animation_render(Shell *shell, shell_state *state, cairo_surface_t *surface)
+static void
+clip_damage(cairo_t *cr, const cairo_region_t *region)
+{
+    int count = cairo_region_num_rectangles(region);
+    for (int i = 0; i < count; i++) {
+        cairo_rectangle_int_t rect;
+        cairo_region_get_rectangle(region, i, &rect);
+        cairo_rectangle(cr, rect.x, rect.y, rect.width, rect.height);
+    }
+
+    cairo_clip(cr);
+}
+
+static void
+render_background(Shell *shell, shell_state *state, gint64 now, double sx, double sy, double rows)
 {
     Motion *motion = &shell->motion;
-    gint64 now = g_get_monotonic_time();
-    update_motion(motion, state, surface, now);
-    double sx = cairo_image_surface_get_width(surface) / (double)SHELL_WIDTH;
-    double sy = cairo_image_surface_get_height(surface) / (double)SHELL_HEIGHT;
     double t = progress(now, motion->page_start, 260);
     double remaining = 1 - t;
-    double rows = progress(now, motion->rows_start, 180);
     gboolean map = (motion->from == PAGE_HOME && state->page == PAGE_NAVIGATION) ||
                    (motion->from == PAGE_NAVIGATION && state->page == PAGE_HOME);
     cairo_t *cr = cairo_create(motion->frame);
+    clip_damage(cr, shell->damage.page);
     cairo_scale(cr, sx, sy);
     set_color(cr, state->light ? LIGHT_BG : COLOR_BG);
     cairo_paint(cr);
@@ -248,16 +257,42 @@ animation_render(Shell *shell, shell_state *state, cairo_surface_t *surface)
     }
 
     cairo_destroy(cr);
-    cr = cairo_create(surface);
+}
+
+void
+animation_render(Shell *shell, shell_state *state, cairo_surface_t *surface)
+{
+    Motion *motion = &shell->motion;
+    gint64 now = g_get_monotonic_time();
+    update_motion(motion, state, surface, now);
+    double sx = cairo_image_surface_get_width(surface) / (double)SHELL_WIDTH;
+    double sy = cairo_image_surface_get_height(surface) / (double)SHELL_HEIGHT;
+    double rows = progress(now, motion->rows_start, 180);
+    damage_update(shell, state, surface, now);
+    if (cairo_region_is_empty(shell->damage.output))
+        return;
+
+    if (!cairo_region_is_empty(shell->damage.page))
+        render_background(shell, state, now, sx, sy, rows);
+
+    cairo_t *cr = cairo_create(surface);
+    clip_damage(cr, shell->damage.output);
     cairo_set_source_surface(cr, motion->frame, 0, 0);
     cairo_paint(cr);
     cairo_scale(cr, sx, sy);
 
-    for (int i = 0; i < FIRST_ROW; i++)
-        animated_button(cr, state, motion, i, now);
+    double left, top, right, bottom;
+    cairo_clip_extents(cr, &left, &top, &right, &bottom);
+    if (bottom > 636) {
+        for (int i = 0; i < FIRST_ROW; i++) {
+            const shell_button *button = get_button(state->page, i);
+            if (button->x - 6 < right && button->x + button->w + 6 > left)
+                animated_button(cr, state, motion, i, now);
+        }
+    }
 
     double overlay = overlay_position(motion, now);
-    if (overlay > 0) {
+    if (overlay > 0 && top < 634) {
         cairo_save(cr);
         cairo_set_source_rgba(cr, 0, 0, 0, 0.38 * overlay);
         cairo_rectangle(cr, 0, 0, SHELL_WIDTH, 634);
@@ -280,7 +315,7 @@ animation_render(Shell *shell, shell_state *state, cairo_surface_t *surface)
 
     double enter = progress(now, motion->banner_start, 230);
     double leave = progress(now, motion->banner_start, 155);
-    if (motion->banner.serial) {
+    if (motion->banner.serial && state->banner_y != (int)(38 + (enter - 1) * 76)) {
         g_mutex_lock(&shell->lock);
         shell->state.banner_y = 38 + (enter - 1) * 76;
         g_mutex_unlock(&shell->lock);

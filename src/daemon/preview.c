@@ -14,6 +14,7 @@ struct preview {
     int width;
     int height;
     gboolean pressed;
+    gboolean exposed;
 };
 
 static uint32_t
@@ -113,7 +114,12 @@ preview_poll(Preview *preview, Shell *shell)
         switch (event.type) {
         case SDL_QUIT:
             return FALSE;
+        case SDL_RENDER_DEVICE_RESET:
+            SDL_DestroyTexture(preview->texture);
+            preview->texture = NULL;
+            break;
         case SDL_WINDOWEVENT:
+            preview->exposed = TRUE;
             if (event.window.event == SDL_WINDOWEVENT_FOCUS_LOST && preview->pressed) {
                 preview->pressed = FALSE;
                 shell_touch(shell, HEADUNIT_TOUCH_UP, -1, -1);
@@ -151,7 +157,7 @@ preview_poll(Preview *preview, Shell *shell)
 }
 
 gboolean
-preview_draw(Preview *preview, cairo_surface_t *surface)
+preview_draw(Preview *preview, cairo_surface_t *surface, const cairo_region_t *damage)
 {
     int width = cairo_image_surface_get_width(surface);
     int height = cairo_image_surface_get_height(surface);
@@ -167,12 +173,28 @@ preview_draw(Preview *preview, cairo_surface_t *surface)
             goto fail;
         preview->width = width;
         preview->height = height;
+        damage = NULL;
     }
 
+    if (!preview->exposed && damage && cairo_region_is_empty(damage))
+        return TRUE;
+
+    preview->exposed = FALSE;
     cairo_surface_flush(surface);
-    if (SDL_UpdateTexture(preview->texture, NULL, cairo_image_surface_get_data(surface),
-                          cairo_image_surface_get_stride(surface)) != 0)
-        goto fail;
+    int stride = cairo_image_surface_get_stride(surface);
+    const uint8_t *pixels = cairo_image_surface_get_data(surface);
+    int count = damage ? cairo_region_num_rectangles(damage) : 1;
+
+    for (int i = 0; i < count; i++) {
+        cairo_rectangle_int_t rect = { 0, 0, width, height };
+        if (damage)
+            cairo_region_get_rectangle(damage, i, &rect);
+
+        SDL_Rect area = { rect.x, rect.y, rect.width, rect.height };
+        if (SDL_UpdateTexture(preview->texture, &area, pixels + rect.y * stride + rect.x * 4, stride) != 0)
+            goto fail;
+    }
+
     SDL_SetRenderDrawColor(preview->renderer, 0, 0, 0, 255);
     if (SDL_RenderClear(preview->renderer) != 0 ||
         SDL_RenderCopy(preview->renderer, preview->texture, NULL, NULL) != 0)

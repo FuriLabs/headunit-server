@@ -13,6 +13,7 @@ struct encoder {
     int width;
     int height;
     uint8_t *yuv;
+    gboolean valid;
     GByteArray *access_unit;
     gint64 start_us;
 };
@@ -42,7 +43,7 @@ luma(uint32_t pixel)
 }
 
 static void
-convert_i420(Encoder *encoder, cairo_surface_t *surface)
+convert_i420(Encoder *encoder, cairo_surface_t *surface, const cairo_rectangle_int_t *rect)
 {
     int w = encoder->width;
     int h = encoder->height;
@@ -52,10 +53,13 @@ convert_i420(Encoder *encoder, cairo_surface_t *surface)
     uint8_t *u_plane = y_plane + w * h;
     uint8_t *v_plane = u_plane + w * h / 4;
 
-    for (int y = 0; y < h; y += 2) {
+    int right = MIN(w, (rect->x + rect->width + 1) & ~1);
+    int bottom = MIN(h, (rect->y + rect->height + 1) & ~1);
+
+    for (int y = rect->y & ~1; y < bottom; y += 2) {
         const uint32_t *row0 = (const uint32_t *)(pixels + y * stride);
         const uint32_t *row1 = (const uint32_t *)(pixels + (y + 1) * stride);
-        for (int x = 0; x < w; x += 2) {
+        for (int x = rect->x & ~1; x < right; x += 2) {
             uint32_t a = row0[x];
             uint32_t b = row0[x + 1];
             uint32_t c = row1[x];
@@ -175,7 +179,8 @@ append_layers(GByteArray *buffer, const SFrameBSInfo *info)
 }
 
 gboolean
-encoder_encode(Encoder *encoder, cairo_surface_t *surface, gboolean keyframe,
+encoder_encode(Encoder *encoder, cairo_surface_t *surface, const cairo_region_t *damage,
+               gboolean keyframe,
                const uint8_t **data, size_t *len)
 {
     ISVCEncoder *codec = encoder->codec;
@@ -190,7 +195,18 @@ encoder_encode(Encoder *encoder, cairo_surface_t *surface, gboolean keyframe,
         return FALSE;
 
     cairo_surface_flush(surface);
-    convert_i420(encoder, surface);
+    if (!encoder->valid || keyframe || !damage) {
+        cairo_rectangle_int_t full = { 0, 0, w, h };
+        convert_i420(encoder, surface, &full);
+        encoder->valid = TRUE;
+    } else {
+        int count = cairo_region_num_rectangles(damage);
+        for (int i = 0; i < count; i++) {
+            cairo_rectangle_int_t rect;
+            cairo_region_get_rectangle(damage, i, &rect);
+            convert_i420(encoder, surface, &rect);
+        }
+    }
 
     if (keyframe && (*codec)->ForceIntraFrame(codec, true) != cmResultSuccess)
         return FALSE;

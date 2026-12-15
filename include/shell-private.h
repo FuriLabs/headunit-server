@@ -150,7 +150,21 @@ typedef struct {
     int pressed;
 } Motion;
 
+typedef struct {
+    cairo_surface_t *target;
+    cairo_region_t *page;
+    cairo_region_t *output;
+    shell_state previous;
+    WeatherInfo weather;
+    BatteryInfo battery;
+    guintptr month;
+    int minute;
+    int today;
+    gint64 last;
+} Damage;
+
 struct shell {
+    Damage damage;
     Motion motion;
     GMutex lock;
     shell_state state;
@@ -245,6 +259,17 @@ banner_visible(const shell_state *state);
  */
 void
 draw_notification_list(cairo_t *cr, const shell_state *state, const Motion *motion, double rows);
+
+/**
+ * Compute page and output damage in framebuffer pixels.
+ *
+ * @param shell Shell owning the retained surfaces
+ * @param state Current shell snapshot
+ * @param surface Destination framebuffer
+ * @param now Monotonic frame time in microseconds
+ */
+void
+damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, gint64 now);
 
 /**
  * Draw the active page below the controls.
