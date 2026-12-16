@@ -14,7 +14,8 @@ typedef struct {
     char *title;
     char *location;
     char *source;
-    char *time;
+    int start_minute;
+    int end_minute;
     gint64 start;
     gboolean all_day;
     guint color;

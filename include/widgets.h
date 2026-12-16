@@ -9,6 +9,16 @@
 #include "shell-private.h"
 
 /**
+ * Format a local time using the desktop clock preference.
+ *
+ * @param minutes Minutes since midnight.
+ * @param clock_12h Whether to use a 12-hour clock
+ * @return Newly allocated time label
+ */
+char *
+format_clock(int minutes, gboolean clock_12h);
+
+/**
  * Select an RGB drawing color.
  *
  * @param cr Cairo context

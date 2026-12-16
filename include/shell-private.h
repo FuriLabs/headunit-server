@@ -95,6 +95,7 @@ typedef struct {
     shell_page previous_page;
     Preferences *preferences;
     int theme;
+    gboolean clock_12h;
     gboolean system_accent;
     unsigned accent;
     gboolean right_hand;

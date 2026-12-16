@@ -19,6 +19,7 @@ struct preferences {
     GSettings *app;
     GSettings *desktop;
     GSettings *background;
+    gboolean have_clock;
     gboolean have_accent;
     gboolean have_dark;
     GTask *task;
@@ -194,6 +195,11 @@ settings_update(shell_state *state)
             state->right_hand = g_settings_get_boolean(prefs->app, "right-hand-drive");
         }
 
+        if (prefs->have_clock) {
+            g_autofree char *format = g_settings_get_string(prefs->desktop, "clock-format");
+            state->clock_12h = g_str_equal(format, "12h");
+        }
+
         g_autofree char *scheme = prefs->desktop ? g_settings_get_string(prefs->desktop, "color-scheme") : NULL;
         state->light = state->theme == 1 || (!state->theme && scheme && !g_str_equal(scheme, "prefer-dark"));
         g_autofree char *accent = NULL;
@@ -259,6 +265,12 @@ settings_init(shell_state *state)
 
     prefs->desktop = open_settings("org.gnome.desktop.interface", "color-scheme",
                                    "accent-color", &prefs->have_accent);
+    if (prefs->desktop) {
+        g_autoptr(GSettingsSchema) schema = NULL;
+        g_object_get(prefs->desktop, "settings-schema", &schema, NULL);
+        prefs->have_clock = g_settings_schema_has_key(schema, "clock-format");
+    }
+
     prefs->background = open_settings("org.gnome.desktop.background", "picture-uri",
                                       "picture-uri-dark", &prefs->have_dark);
     GSettings *sources[] = { prefs->app, prefs->desktop, prefs->background };

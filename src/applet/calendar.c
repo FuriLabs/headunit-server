@@ -30,7 +30,6 @@ event_free(gpointer data)
     g_free(event->title);
     g_free(event->location);
     g_free(event->source);
-    g_free(event->time);
     g_free(event);
 }
 
@@ -131,16 +130,13 @@ add_instance(ICalComponent *component, ICalTime *start, ICalTime *end,
         event->start = g_date_time_to_unix(from);
         event->all_day = all_day;
 
-        if (all_day) {
-            event->time = g_strdup("All day");
-        } else if (instant) {
-            event->time = g_date_time_format(from, "%H:%M");
-        } else {
-            g_autofree char *a = g_date_time_compare(from, day) < 0 ?
-                                 g_strdup("00:00") : g_date_time_format(from, "%H:%M");
-            g_autofree char *b = g_date_time_compare(until, next) >= 0 ?
-                                 g_strdup("24:00") : g_date_time_format(until, "%H:%M");
-            event->time = g_strdup_printf("%s – %s", a, b);
+        if (!all_day) {
+            event->start_minute = g_date_time_compare(from, day) < 0 ? 0 :
+                                  g_date_time_get_hour(from) * 60 + g_date_time_get_minute(from);
+            event->end_minute = -1;
+            if (!instant)
+                event->end_minute = g_date_time_compare(until, next) >= 0 ? 1440 :
+                                    g_date_time_get_hour(until) * 60 + g_date_time_get_minute(until);
         }
 
         if (!query->month->days[index])

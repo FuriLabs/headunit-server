@@ -400,10 +400,18 @@ draw_weather(cairo_t *cr, const shell_state *state)
     }
 
     weather_label(cr, 64, 95, 636, 40, fg, w->city, TRUE);
+    g_autoptr(GDateTime) when = w->updated ? g_date_time_new_from_unix_local(w->updated) : NULL;
+    const char *location = w->saved ? "Saved location" : "Current location";
     char subtitle[128];
-    g_snprintf(subtitle, sizeof subtitle, "%s%s%s",
-               w->saved ? "Saved location" : "Current location",
-               *w->updated ? "  ·  " : "", w->updated);
+    if (when) {
+        int minutes = g_date_time_get_hour(when) * 60 + g_date_time_get_minute(when);
+        g_autofree char *day = g_date_time_format(when, "%a");
+        g_autofree char *updated = format_clock(minutes, state->clock_12h);
+        g_snprintf(subtitle, sizeof subtitle, "%s  -  %s %s", location, day, updated);
+    } else {
+        g_strlcpy(subtitle, location, sizeof subtitle);
+    }
+
     text(cr, 64, 138, 22, dim, subtitle, FALSE);
     weather_icon(cr, w->icon, 147, 259, 164, fg);
     text(cr, 267, 276, 78, fg, w->temperature, TRUE);
@@ -428,7 +436,8 @@ draw_weather(cairo_t *cr, const shell_state *state)
         int x = 64 + i * width;
         rounded_rect(cr, x, 386, width - 16, 146, 24, fill);
         weather_icon(cr, slot->icon, x + 62, 459, 76, fg);
-        text(cr, x + 128, 444, 23, dim, slot->time, FALSE);
+        g_autofree char *time = format_clock(slot->minute, state->clock_12h);
+        text(cr, x + 128, 444, 23, dim, time, FALSE);
         text(cr, x + 128, 493, 30, fg, slot->temperature, TRUE);
     }
 
@@ -516,14 +525,19 @@ draw_calendar(cairo_t *cr, const shell_state *state)
         int y = 138 + 126 * i;
         rounded_rect(cr, 740, y, 500, 114, 20, fill);
         rounded_rect(cr, 756, y + 18, 5, 78, 2, event->color);
-        text(cr, 780, y + 30, 20, accent, event->time, TRUE);
+        g_autofree char *start = event->all_day ? g_strdup("All day") :
+                                 format_clock(event->start_minute, state->clock_12h);
+        g_autofree char *end = !event->all_day && event->end_minute >= 0 ?
+                               format_clock(event->end_minute, state->clock_12h) : NULL;
+        g_autofree char *range = end ? g_strdup_printf("%s - %s", start, end) : NULL;
+        text(cr, 780, y + 30, 20, accent, range ? range : start, TRUE);
         weather_label(cr, 780, y + 65, 440, 24, fg, event->title, TRUE);
         weather_label(cr, 780, y + 95, 440, 19, dim,
                       *event->location ? event->location : event->source, FALSE);
     }
 
     if (state->event_count > AGENDA_ROWS) {
-        g_snprintf(title, sizeof title, "%d–%d of %d", state->event_offset + 1,
+        g_snprintf(title, sizeof title, "%d-%d of %d", state->event_offset + 1,
                    MIN(state->event_count, state->event_offset + AGENDA_ROWS), state->event_count);
         center_text(cr, 990, 560, 19, dim, title);
     } else if (*month->status) {
@@ -651,7 +665,8 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
                         state->info.progress != old->info.progress;
     gboolean bell = !!state->note.count != !!old->note.count;
     int sidebar = state->right_hand ? 0 : SHELL_WIDTH - SIDEBAR_WIDTH;
-    gboolean full = state->wallpaper_revision != old->wallpaper_revision ||
+    gboolean full = state->clock_12h != old->clock_12h ||
+                    state->wallpaper_revision != old->wallpaper_revision ||
                     state->right_hand != old->right_hand || state->accent != old->accent ||
                     cache->target != surface || motion->page_start == now || state->hidden != old->hidden ||
                     state->light != old->light || state->page != old->page;

@@ -171,12 +171,24 @@ transport(cairo_t *cr, shell_action action, gboolean playing)
     }
 }
 
+char *
+format_clock(int minutes, gboolean clock_12h)
+{
+    int hour = minutes / 60;
+    if (!clock_12h)
+        return g_strdup_printf("%02d:%02d", hour, minutes % 60);
+
+    return g_strdup_printf("%d:%02d %s", hour % 12 ? hour % 12 : 12, minutes % 60,
+                           hour % 24 < 12 ? "AM" : "PM");
+}
+
 static void
 draw_battery_clock(cairo_t *cr, const shell_state *state, unsigned fg)
 {
     BatteryInfo info = battery_get_info(state->battery);
     g_autoptr(GDateTime) now = g_date_time_new_now_local();
-    g_autofree char *clock = g_date_time_format(now, "%H:%M");
+    int minutes = g_date_time_get_hour(now) * 60 + g_date_time_get_minute(now);
+    g_autofree char *clock = format_clock(minutes, state->clock_12h);
     int baseline = info.available ? 12 : 0;
 
     if (info.available) {
@@ -216,6 +228,10 @@ draw_battery_clock(cairo_t *cr, const shell_state *state, unsigned fg)
 
     set_color(cr, fg);
     cairo_set_line_width(cr, 1.8);
+    cairo_save(cr);
+    if (state->clock_12h)
+        cairo_translate(cr, -13, 0);
+
     rounded_path(cr, -42, baseline - 8, 17, 17, 3);
     cairo_move_to(cr, -42, baseline - 2);
     cairo_line_to(cr, -25, baseline - 2);
@@ -226,7 +242,8 @@ draw_battery_clock(cairo_t *cr, const shell_state *state, unsigned fg)
     }
 
     cairo_stroke(cr);
-    center_text(cr, 12, baseline, 21, fg, clock);
+    cairo_restore(cr);
+    center_text(cr, 12, baseline, state->clock_12h ? 18 : 21, fg, clock);
 }
 
 static void

@@ -13,7 +13,7 @@
 typedef struct weather Weather;
 
 typedef struct {
-    char time[16];
+    int minute;
     char temperature[32];
     char icon[80];
 } WeatherForecast;
@@ -26,7 +26,7 @@ typedef struct {
     char feels_like[32];
     char wind[128];
     char humidity[64];
-    char updated[64];
+    gint64 updated;
     char status[160];
     gboolean saved;
     guint count;

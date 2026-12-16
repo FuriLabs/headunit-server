@@ -112,14 +112,7 @@ updated(GWeatherInfo *info, gpointer data)
     view->status[0] = 0;
 
     time_t stamp;
-    view->updated[0] = 0;
-    if (gweather_info_get_value_update(info, &stamp)) {
-        g_autoptr(GDateTime) when = g_date_time_new_from_unix_local(stamp);
-        if (when) {
-            g_autofree char *time = g_date_time_format(when, "%a %H:%M");
-            label(view->updated, sizeof view->updated, time);
-        }
-    }
+    view->updated = gweather_info_get_value_update(info, &stamp) ? stamp : 0;
 
     view->count = 0;
     time_t next = g_get_real_time() / G_TIME_SPAN_SECOND;
@@ -134,8 +127,7 @@ updated(GWeatherInfo *info, gpointer data)
         if (!when || !temperature(forecast, unit, FALSE, slot->temperature, sizeof slot->temperature))
             continue;
 
-        g_autofree char *time = g_date_time_format(when, "%H:%M");
-        label(slot->time, sizeof slot->time, time);
+        slot->minute = g_date_time_get_hour(when) * 60 + g_date_time_get_minute(when);
         label(slot->icon, sizeof slot->icon, gweather_info_get_symbolic_icon_name(forecast));
         next = stamp;
         view->count++;
