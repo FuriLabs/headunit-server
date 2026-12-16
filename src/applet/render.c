@@ -306,8 +306,7 @@ draw_telephony(cairo_t *cr, const shell_state *state)
             cairo_save(cr);
             cairo_rectangle(cr, 82, y + 4, 1070, 84);
             cairo_clip(cr);
-            text(cr, 82, y + 40, 26, pressed ? ink : fg, contact->name, TRUE);
-            text(cr, 82, y + 72, 21, pressed ? ink : dim, contact->number, FALSE);
+            text(cr, 82, y + 55, 26, pressed ? ink : fg, contact->name, TRUE);
             cairo_restore(cr);
             set_color(cr, pressed ? ink : accent);
             cairo_set_line_width(cr, 3);
@@ -332,11 +331,10 @@ draw_telephony(cairo_t *cr, const shell_state *state)
     if (state->page == PAGE_CONFIRM) {
         center_text(cr, 640, 140, 26, accent, "Call contact");
         cairo_save(cr);
-        cairo_rectangle(cr, 70, 168, 1140, 100);
+        cairo_rectangle(cr, 70, 198, 1140, 100);
         cairo_clip(cr);
-        center_text(cr, 640, 218, 46, fg, state->selected.name);
+        center_text(cr, 640, 248, 46, fg, state->selected.name);
         cairo_restore(cr);
-        center_text(cr, 640, 292, 32, dim, state->selected.number);
         center_text(cr, 640, 354, 22, accent, status);
         return;
     }

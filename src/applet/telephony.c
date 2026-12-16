@@ -147,6 +147,10 @@ parse_contacts(GVariant *reply)
 
         JsonObject *person = json_node_get_object(node);
         const char *name = string_value(json_object_get_member(person, "name"));
+        char number[41];
+        if (!name || !*name || contact_number(name, number, sizeof number))
+            name = "Unnamed contact";
+
         JsonNode *phones = json_object_get_member(person, "numbers");
         if (!phones || !JSON_NODE_HOLDS_ARRAY(phones))
             continue;
@@ -158,7 +162,7 @@ parse_contacts(GVariant *reply)
             if (!phone || !contact_number(phone, contact.number, sizeof contact.number))
                 continue;
 
-            copy_text(contact.name, sizeof contact.name, name && *name ? name : "Unnamed contact");
+            copy_text(contact.name, sizeof contact.name, name);
             g_array_append_val(contacts, contact);
         }
     }
