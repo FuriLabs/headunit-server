@@ -105,7 +105,11 @@ draw_notification_list(cairo_t *cr, const shell_state *state, const Motion *moti
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
     unsigned accent = state->accent;
 
-    rounded_rect(cr, 864, 392, 400, 232, 32, card);
+    if (state->page == PAGE_HOME)
+        rounded_rect(cr, 1064 - SIDEBAR_WIDTH / 2, 384, SIDEBAR_WIDTH, DASHBOARD_HEIGHT - 384, 32, card);
+    else
+        rounded_rect(cr, 864, 392, 400, 232, 32, card);
+
     const NotificationInfo *notes = &state->note;
     text(cr, 888, 429, 22, accent, "Notifications", TRUE);
     if (notes->count)
@@ -194,12 +198,13 @@ draw_sidebar(cairo_t *cr, const shell_state *state, const Motion *motion, double
     double left, top, right, bottom;
     cairo_clip_extents(cr, &left, &top, &right, &bottom);
     double expand = motion->expansion;
-    if (expand == 0 && top >= 376) {
+    if (expand == 0 && top >= 384) {
         draw_notification_list(cr, state, motion, rows);
         return;
     }
 
-    rounded_rect(cr, 864, 16, 400, 360 + 248 * expand, 32, card);
+    rounded_rect(cr, 1064 - SIDEBAR_WIDTH / 2, 0, SIDEBAR_WIDTH,
+                 384 + (DASHBOARD_HEIGHT - 384) * expand, 32, card);
     text(cr, 888, 60, 24, accent, "Music", TRUE);
     double reveal = MAX(0.0, 2 * expand - 1);
     int label_x = state->info.art ? 1012 - 124 * reveal : 888;
@@ -226,9 +231,11 @@ draw_sidebar(cairo_t *cr, const shell_state *state, const Motion *motion, double
                 accent, state->info.artist, FALSE);
     media_label(cr, 888, 226 + 246 * expand, 20, dim, state->info.status, FALSE);
 
-    if (expand < 1 && bottom > 392) {
+    if (expand < 1 && bottom > 384) {
         cairo_save(cr);
-        cairo_translate(cr, 0, 248 * expand);
+        cairo_rectangle(cr, 1064 - SIDEBAR_WIDTH / 2, 384, SIDEBAR_WIDTH, DASHBOARD_HEIGHT - 384);
+        cairo_clip(cr);
+        cairo_translate(cr, 0, (DASHBOARD_HEIGHT - 384) * expand);
         draw_notification_list(cr, state, motion, rows);
         cairo_restore(cr);
     }
@@ -541,8 +548,9 @@ render_page(cairo_t *cr, const shell_state *state, const Motion *motion, double 
 {
     switch (state->page) {
     case PAGE_HOME:
-        draw_map(cr, state, state->right_hand ? 432 - (int)shift : 16, 16, 832 + (int)shift, 608);
-        cairo_translate(cr, state->right_hand ? -848 - shift : shift, 0);
+        draw_map(cr, state, state->right_hand ? SIDEBAR_WIDTH - (int)shift : 0,
+                 0, SHELL_WIDTH - SIDEBAR_WIDTH + (int)shift, DASHBOARD_HEIGHT);
+        cairo_translate(cr, SIDEBAR_OFFSET(state->right_hand) + (state->right_hand ? -shift : shift), 0);
         draw_sidebar(cr, state, motion, rows);
         break;
     case PAGE_MEDIA:
@@ -554,7 +562,7 @@ render_page(cairo_t *cr, const shell_state *state, const Motion *motion, double 
         draw_power(cr, state);
         break;
     case PAGE_NAVIGATION:
-        draw_map(cr, state, 16, 16, 1248, 608);
+        draw_map(cr, state, 0, 0, SHELL_WIDTH, DASHBOARD_HEIGHT);
         break;
     case PAGE_TELEPHONY:
     case PAGE_CONFIRM:
@@ -627,7 +635,7 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
     gboolean rows = moving(cache->last, motion->rows_start, 180) ||
                     state->note.highlight != old->note.highlight;
     gboolean bell = !!state->note.count != !!old->note.count;
-    int sidebar = state->right_hand ? 0 : 856;
+    int sidebar = state->right_hand ? 0 : SHELL_WIDTH - SIDEBAR_WIDTH;
     gboolean full = state->wallpaper_revision != old->wallpaper_revision ||
                     state->right_hand != old->right_hand || state->accent != old->accent ||
                     cache->target != surface || motion->page_start == now || state->hidden != old->hidden ||
@@ -647,7 +655,7 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
     if (input && (old->pressed >= FIRST_ROW || state->pressed >= FIRST_ROW ||
                   old->focus >= FIRST_ROW || state->focus >= FIRST_ROW)) {
         if (state->page == PAGE_HOME)
-            invalidate(cache->page, surface, sidebar, 0, 424, 634);
+            invalidate(cache->page, surface, sidebar, 0, SIDEBAR_WIDTH, 634);
         else
             page = TRUE;
     }
@@ -655,12 +663,12 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
     switch (state->page) {
     case PAGE_HOME:
         if (moving(cache->last, motion->expand_start, 240))
-            invalidate(cache->page, surface, sidebar, 0, 424, 634);
+            invalidate(cache->page, surface, sidebar, 0, SIDEBAR_WIDTH, 634);
         else if (music_changed(&state->info, &old->info))
-            invalidate(cache->page, surface, sidebar, 0, 424, state->list_hidden ? 634 : 384);
+            invalidate(cache->page, surface, sidebar, 0, SIDEBAR_WIDTH, state->list_hidden ? 634 : 384);
 
         if (rows && !state->list_hidden)
-            invalidate(cache->page, surface, sidebar, 384, 424, 250);
+            invalidate(cache->page, surface, sidebar, 384, SIDEBAR_WIDTH, 250);
         break;
     case PAGE_MEDIA:
         page |= music_changed(&state->info, &old->info);
@@ -714,7 +722,7 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
     if (moving(cache->last, motion->list_start, 200))
         invalidate(cache->output, surface, 0, 0, SHELL_WIDTH, 634);
     else if (state->list_open && rows)
-        invalidate(cache->output, surface, sidebar, 384, 424, 250);
+        invalidate(cache->output, surface, state->right_hand ? 0 : 856, 384, 424, 250);
 
     if (moving(cache->last, motion->banner_start, 230))
         invalidate(cache->output, surface, state->right_hand ? 544 : 40, 0, 700, 196);

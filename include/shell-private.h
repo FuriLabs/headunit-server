@@ -200,6 +200,10 @@ struct shell {
 #define LIST_HEIGHT (5 * ROW_HEIGHT)
 #define FIRST_ROW 7
 
+#define DASHBOARD_HEIGHT 634
+#define SIDEBAR_WIDTH 420
+#define SIDEBAR_OFFSET(right) ((right) ? SIDEBAR_WIDTH / 2 - 1064 : SHELL_WIDTH - SIDEBAR_WIDTH / 2 - 1064)
+
 /**
  * Look up a dock or page button.
  *

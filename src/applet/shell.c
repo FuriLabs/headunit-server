@@ -467,6 +467,9 @@ shell_touch(Shell *shell, headunit_touch_action action, int x, int y)
     shell_state *state = &shell->state;
     gboolean visible = state->list_open || (state->page == PAGE_HOME && !state->list_hidden);
     int side_x = state->right_hand ? x + 848 : x;
+    if (state->page == PAGE_HOME && !state->list_open)
+        side_x = x - SIDEBAR_OFFSET(state->right_hand);
+
     int banner_x = state->right_hand ? x - 504 : x;
     int target = visible ? notification_hit(side_x, y) : 0;
     if (banner_visible(state) && banner_x >= 48 && banner_x < 728 && y >= state->banner_y && y < state->banner_y + 142)

@@ -202,6 +202,11 @@ render_background(Shell *shell, shell_state *state, gint64 now, double sx, doubl
     cairo_paint(cr);
     if (state->wallpaper) {
         cairo_save(cr);
+        if (state->page == PAGE_HOME || state->page == PAGE_NAVIGATION) {
+            cairo_rectangle(cr, 0, DASHBOARD_HEIGHT, SHELL_WIDTH, SHELL_HEIGHT - DASHBOARD_HEIGHT);
+            cairo_clip(cr);
+        }
+
         cairo_scale(cr, SHELL_WIDTH / 1920.0, SHELL_HEIGHT / 1080.0);
         cairo_set_source_surface(cr, state->wallpaper, 0, 0);
         cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_PAD);
@@ -214,7 +219,7 @@ render_background(Shell *shell, shell_state *state, gint64 now, double sx, doubl
     cairo_clip(cr);
 
     if (map && t < 1) {
-        double shift = 416 * (state->page == PAGE_HOME ? remaining : t);
+        double shift = SIDEBAR_WIDTH * (state->page == PAGE_HOME ? remaining : t);
         state->page = PAGE_HOME;
         render_page(cr, state, motion, rows, shift);
         for (int i = FIRST_ROW; i < button_count(PAGE_HOME); i++)
