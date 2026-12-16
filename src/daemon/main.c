@@ -6,6 +6,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "encoder.h"
+#include "overdrive.h"
 #include "preview.h"
 #include "session.h"
 #include "shell.h"
@@ -201,6 +202,7 @@ main(int argc, char **argv)
     GError *error = NULL;
     Shell *shell = NULL;
     Preview *preview = NULL;
+    GDBusConnection *power_bus = NULL;
     int result = EXIT_FAILURE;
 
     GOptionEntry entries[] = {
@@ -283,6 +285,8 @@ main(int argc, char **argv)
         preview = preview_new(default_config.width, default_config.height);
         if (!preview)
             goto out;
+
+        power_bus = overdrive_enable(NULL);
     }
 
     session_options config = {
@@ -294,12 +298,14 @@ main(int argc, char **argv)
         .cert = cert,
         .key = key,
         .ca = ca,
-        .insecure = insecure
+        .insecure = insecure,
+        .preview = preview_enabled
     };
 
     result = run(shell, preview, projection ? &config : NULL, bitrate, default_config);
 
 out:
+    overdrive_disable(power_bus);
     preview_free(preview);
     shell_free(shell);
     g_option_context_free(options);

@@ -5,6 +5,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include "overdrive.h"
 #include "session.h"
 #include "usb.h"
 
@@ -14,6 +15,7 @@ struct session {
     GThread *worker;
     GCancellable *cancellable;
     UsbConnection *usb;
+    GDBusConnection *power_bus;
     GMutex lock;
     session_options options;
     headunit_video_config config;
@@ -35,6 +37,8 @@ on_state(void *userdata, headunit_state state)
         shell_set_status(session->shell, "NEGOTIATING");
         break;
     case HEADUNIT_STATE_ACTIVE:
+        if (!session->options.preview && !session->power_bus)
+            session->power_bus = overdrive_enable(session->cancellable);
         shell_set_status(session->shell, "CONNECTED");
         break;
     case HEADUNIT_STATE_CLOSED:
@@ -137,6 +141,7 @@ run_session(gpointer userdata)
     session->result = rc;
     session->finished = TRUE;
     g_mutex_unlock(&session->lock);
+    overdrive_disable(g_steal_pointer(&session->power_bus));
     shell_set_status(session->shell, rc == HEADUNIT_OK ? "DISCONNECTED" : "FAILED");
     return NULL;
 }
