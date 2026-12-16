@@ -188,6 +188,18 @@ draw_notification_list(cairo_t *cr, const shell_state *state, const Motion *moti
 }
 
 static void
+draw_progress(cairo_t *cr, const shell_state *state, double x, double y, double width)
+{
+    if (!state->info.has_progress)
+        return;
+
+    rounded_rect(cr, x, y, width, 6, 3, state->light ? LIGHT_BUTTON : COLOR_BUTTON);
+    double filled = width * state->info.progress;
+    if (filled > 0)
+        rounded_rect(cr, x, y, filled, 6, MIN(3.0, filled / 2), state->accent);
+}
+
+static void
 draw_sidebar(cairo_t *cr, const shell_state *state, const Motion *motion, double rows)
 {
     unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
@@ -231,6 +243,8 @@ draw_sidebar(cairo_t *cr, const shell_state *state, const Motion *motion, double
                 accent, state->info.artist, FALSE);
     media_label(cr, 888, 226 + 246 * expand, 20, dim, state->info.status, FALSE);
 
+    draw_progress(cr, state, 888, 244 + 248 * expand, 352);
+
     if (expand < 1 && bottom > 384) {
         cairo_save(cr);
         cairo_rectangle(cr, 1064 - SIDEBAR_WIDTH / 2, 384, SIDEBAR_WIDTH, DASHBOARD_HEIGHT - 384);
@@ -261,6 +275,7 @@ draw_media(cairo_t *cr, const shell_state *state)
     media_label(cr, 540, 226, 48, fg, state->info.title, TRUE);
     media_label(cr, 540, 286, 28, dim, state->info.artist, FALSE);
     media_label(cr, 540, 334, 24, dim, state->info.status, FALSE);
+    draw_progress(cr, state, 540, 358, 580);
 }
 
 static void
@@ -632,6 +647,8 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
     gboolean input = old->pressed != state->pressed || old->focus != state->focus || press;
     gboolean rows = moving(cache->last, motion->rows_start, 180) ||
                     state->note.highlight != old->note.highlight;
+    gboolean progress = state->info.has_progress != old->info.has_progress ||
+                        state->info.progress != old->info.progress;
     gboolean bell = !!state->note.count != !!old->note.count;
     int sidebar = state->right_hand ? 0 : SHELL_WIDTH - SIDEBAR_WIDTH;
     gboolean full = state->wallpaper_revision != old->wallpaper_revision ||
@@ -665,11 +682,16 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
         else if (music_changed(&state->info, &old->info))
             invalidate(cache->page, surface, sidebar, 0, SIDEBAR_WIDTH, state->list_hidden ? 634 : 384);
 
+        if (progress)
+            invalidate(cache->page, surface, sidebar + 32, state->list_hidden ? 490 : 242, 356, 10);
+
         if (rows && !state->list_hidden)
             invalidate(cache->page, surface, sidebar, 384, SIDEBAR_WIDTH, 250);
         break;
     case PAGE_MEDIA:
         page |= music_changed(&state->info, &old->info);
+        if (progress)
+            invalidate(cache->page, surface, 538, 356, 584, 10);
         break;
     case PAGE_TELEPHONY:
     case PAGE_CONFIRM:

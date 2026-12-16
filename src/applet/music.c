@@ -169,12 +169,19 @@ art_update(Music *music, const char *url)
 
 typedef struct {
     GDBusProxy *proxy;
+    GVariant *track;
+    gint64 next_read;
+    gint64 position;
+    gboolean playing;
+    gboolean pending;
+    gboolean discard;
 } Player;
 
 static void
 player_clear(gpointer data)
 {
     Player *player = data;
+    g_clear_pointer(&player->track, g_variant_unref);
     g_clear_object(&player->proxy);
 }
 
@@ -182,6 +189,69 @@ static void
 player_unref(gpointer data)
 {
     g_rc_box_release_full(data, player_clear);
+}
+
+static void
+position_ready(GObject *source, GAsyncResult *result, gpointer data)
+{
+    Player *player = data;
+    g_autoptr(GVariant) reply = g_dbus_proxy_call_finish(G_DBUS_PROXY(source), result, NULL);
+    if (!player->discard) {
+        player->position = -1;
+        if (reply && g_variant_is_of_type(reply, G_VARIANT_TYPE("(v)"))) {
+            g_autoptr(GVariant) value = NULL;
+            g_variant_get(reply, "(v)", &value);
+            if (g_variant_is_of_type(value, G_VARIANT_TYPE_INT64))
+                player->position = g_variant_get_int64(value);
+        }
+    }
+
+    player->pending = FALSE;
+    player->discard = FALSE;
+    player_unref(player);
+}
+
+static void
+read_progress(Player *player, GVariant *meta, MusicInfo *info)
+{
+    gint64 length = 0;
+    if (!meta || !g_variant_is_of_type(meta, G_VARIANT_TYPE_VARDICT) ||
+        !g_variant_lookup(meta, "mpris:length", "x", &length) || length <= 0) {
+        g_clear_pointer(&player->track, g_variant_unref);
+        return;
+    }
+
+    if (!player->track || !g_variant_equal(player->track, meta)) {
+        g_clear_pointer(&player->track, g_variant_unref);
+        player->track = g_variant_ref(meta);
+        player->position = -1;
+        player->discard = player->pending;
+        player->next_read = 0;
+    }
+
+    if (player->playing != info->playing) {
+        player->playing = info->playing;
+        player->next_read = 0;
+    }
+
+    gint64 now = g_get_monotonic_time();
+    if (!player->pending && now >= player->next_read) {
+        player->pending = TRUE;
+        player->next_read = now + (info->playing ? 1 : 5) * G_TIME_SPAN_SECOND;
+        g_dbus_proxy_call(player->proxy,
+                          "org.freedesktop.DBus.Properties.Get",
+                          g_variant_new("(ss)", PLAYER, "Position"),
+                          G_DBUS_CALL_FLAGS_NO_AUTO_START,
+                          1500,
+                          NULL,
+                          position_ready,
+                          g_rc_box_acquire(player));
+    }
+
+    if (player->position >= 0) {
+        info->has_progress = TRUE;
+        info->progress = MIN(1.0, (double)player->position / length);
+    }
 }
 
 static void
@@ -307,7 +377,7 @@ music_snapshot(Music *music, MusicInfo *info)
     GHashTableIter iter;
     gpointer key, value;
     const char *selected = NULL;
-    GDBusProxy *best = NULL;
+    Player *best = NULL;
     int score = 0;
     *info = (MusicInfo){ .title = "No player", .status = "Open a music app" };
 
@@ -328,7 +398,7 @@ music_snapshot(Music *music, MusicInfo *info)
 
         score = rank;
         selected = key;
-        best = player->proxy;
+        best = player;
         info->playing = rank == 3;
         g_strlcpy(info->status, rank == 3 ? "Playing" : rank == 2 ? "Paused" : "Stopped",
                   sizeof info->status);
@@ -346,7 +416,8 @@ music_snapshot(Music *music, MusicInfo *info)
         return;
     }
 
-    g_autoptr(GVariant) meta = g_dbus_proxy_get_cached_property(best, "Metadata");
+    g_autoptr(GVariant) meta = g_dbus_proxy_get_cached_property(best->proxy, "Metadata");
+    read_progress(best, score > 1 ? meta : NULL, info);
     const char *title = NULL;
     const char *url = NULL;
     g_auto(GStrv) artists = NULL;
