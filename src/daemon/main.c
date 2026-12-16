@@ -42,10 +42,14 @@ same_video(const headunit_video_config *a, const headunit_video_config *b)
 static int
 run(Shell *shell,
     Preview *preview,
-    Session *session,
+    const session_options *options,
     int bitrate,
     headunit_video_config default_config)
 {
+    Session *session = NULL;
+    gboolean usb = options && !options->host && !options->listen;
+    gboolean reconnect = FALSE;
+    gint64 retry_at = 0;
     headunit_video_config current = { 0 };
     cairo_surface_t *surface = NULL;
     Encoder *encoder = NULL;
@@ -56,11 +60,37 @@ run(Shell *shell,
         gint64 start = g_get_monotonic_time();
         for (int i = 0; i < 16 && g_main_context_iteration(NULL, FALSE); i++)
             continue;
+
         int rc;
-        if (session && session_finished(session, &rc)) {
-            result = rc == HEADUNIT_OK ? EXIT_SUCCESS : EXIT_FAILURE;
-            break;
+        if (session && (session_finished(session, &rc) || reconnect)) {
+            if (!usb) {
+                result = rc == HEADUNIT_OK ? EXIT_SUCCESS : EXIT_FAILURE;
+                break;
+            }
+
+            session_free(session);
+            session = NULL;
+            encoder_free(encoder);
+            encoder = NULL;
+            reconnect = FALSE;
+            retry_at = g_get_monotonic_time() + G_TIME_SPAN_SECOND;
+            shell_set_status(shell, "WAITING FOR USB");
         }
+
+        if (options && !session) {
+            if (start < retry_at) {
+                g_usleep(50000);
+                continue;
+            }
+
+            session = session_new(shell, options);
+            if (!session) {
+                g_warning("could not create head unit session");
+                result = EXIT_FAILURE;
+                break;
+            }
+        }
+
         if (preview && !preview_poll(preview, shell))
             break;
 
@@ -130,6 +160,11 @@ run(Shell *shell,
                     g_debug("video frame not queued: %d", rc);
                 } else {
                     g_warning("could not submit video frame: %d", rc);
+                    if (usb) {
+                        reconnect = TRUE;
+                        continue;
+                    }
+
                     result = EXIT_FAILURE;
                     break;
                 }
@@ -141,6 +176,7 @@ run(Shell *shell,
             g_usleep((gulong)remaining);
     }
 
+    session_free(session);
     encoder_free(encoder);
     if (surface)
         cairo_surface_destroy(surface);
@@ -165,7 +201,6 @@ main(int argc, char **argv)
     GError *error = NULL;
     Shell *shell = NULL;
     Preview *preview = NULL;
-    Session *session = NULL;
     int result = EXIT_FAILURE;
 
     GOptionEntry entries[] = {
@@ -250,29 +285,21 @@ main(int argc, char **argv)
             goto out;
     }
 
-    if (projection) {
-        session_options config = {
-            .host = host,
-            .listen = listen,
-            .listen_any = listen_any,
-            .port = port,
-            .timeout_ms = timeout_ms,
-            .cert = cert,
-            .key = key,
-            .ca = ca,
-            .insecure = insecure
-        };
-        session = session_new(shell, &config);
-        if (!session) {
-            g_warning("could not create head unit session");
-            goto out;
-        }
-    }
+    session_options config = {
+        .host = host,
+        .listen = listen,
+        .listen_any = listen_any,
+        .port = port,
+        .timeout_ms = timeout_ms,
+        .cert = cert,
+        .key = key,
+        .ca = ca,
+        .insecure = insecure
+    };
 
-    result = run(shell, preview, session, bitrate, default_config);
+    result = run(shell, preview, projection ? &config : NULL, bitrate, default_config);
 
 out:
-    session_free(session);
     preview_free(preview);
     shell_free(shell);
     g_option_context_free(options);
