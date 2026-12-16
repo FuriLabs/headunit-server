@@ -2,3 +2,4 @@
 /headunit-server
 *.pem
 *.key
+/data/gschemas.compiled

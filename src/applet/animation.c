@@ -134,7 +134,7 @@ animate_banner(cairo_t *cr, const shell_state *state, const NotificationItem *it
         return;
 
     cairo_save(cr);
-    cairo_translate(cr, 0, offset);
+    cairo_translate(cr, state->right_hand ? 504 : 0, offset);
     cairo_rectangle(cr, 44, 32, 690, 160);
     cairo_clip(cr);
     if (opacity < 1)
@@ -200,6 +200,15 @@ render_background(Shell *shell, shell_state *state, gint64 now, double sx, doubl
     cairo_scale(cr, sx, sy);
     set_color(cr, state->light ? LIGHT_BG : COLOR_BG);
     cairo_paint(cr);
+    if (state->wallpaper) {
+        cairo_save(cr);
+        cairo_scale(cr, SHELL_WIDTH / 1920.0, SHELL_HEIGHT / 1080.0);
+        cairo_set_source_surface(cr, state->wallpaper, 0, 0);
+        cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_PAD);
+        cairo_paint_with_alpha(cr, state->light ? 0.56 : 0.64);
+        cairo_restore(cr);
+    }
+
     cairo_save(cr);
     cairo_rectangle(cr, 0, 0, SHELL_WIDTH, 634);
     cairo_clip(cr);
@@ -298,7 +307,7 @@ animation_render(Shell *shell, shell_state *state, cairo_surface_t *surface)
         cairo_rectangle(cr, 0, 0, SHELL_WIDTH, 634);
         cairo_clip(cr);
         cairo_paint(cr);
-        cairo_translate(cr, 0, (1 - overlay) * 42);
+        cairo_translate(cr, state->right_hand ? -848 : 0, (1 - overlay) * 42);
         scale_at(cr, 1080, 624, 0.92 + 0.08 * overlay);
         cairo_rectangle(cr, 864, 392, 400, 232);
         cairo_clip(cr);

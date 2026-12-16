@@ -4,6 +4,7 @@
  */
 
 #include "widgets.h"
+#include "settings.h"
 
 void
 set_color(cairo_t *cr, unsigned color)
@@ -354,6 +355,12 @@ draw_app_icon(cairo_t *cr, const shell_state *state, shell_action action, unsign
 void
 draw_button(cairo_t *cr, const shell_state *state, int index)
 {
+    gboolean settings = state->page == PAGE_SETTINGS || state->page == PAGE_DRIVING || state->page == PAGE_ABOUT;
+    if (settings && index >= FIRST_ROW) {
+        draw_setting(cr, state, index);
+        return;
+    }
+
     const shell_button *b = get_button(state->page, index);
     shell_button shifted;
     if (state->page == PAGE_HOME && state->list_hidden && index >= FIRST_ROW) {
@@ -363,7 +370,7 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
     }
 
     unsigned fill = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
-    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    unsigned accent = state->accent;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
     if (b->action == ACTION_EVENTS_PREV || b->action == ACTION_EVENTS_NEXT) {
         if (state->event_count <= AGENDA_ROWS)
@@ -381,7 +388,7 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
         selected = (action == ACTION_LAUNCHER && state->page == PAGE_DRAWER) ||
                    (action == ACTION_NAVIGATION && (state->page == PAGE_HOME || state->page == PAGE_NAVIGATION)) ||
                    (action == ACTION_MEDIA && state->page == PAGE_MEDIA) ||
-                   (action == ACTION_SETTINGS && state->page == PAGE_SETTINGS) ||
+                   (action == ACTION_SETTINGS && settings) ||
                    (action == ACTION_BATTERY && state->page == PAGE_BATTERY) ||
                    (action == ACTION_TELEPHONY && state->page >= PAGE_TELEPHONY && state->page <= PAGE_RING) ||
                    (action == ACTION_WEATHER && state->page == PAGE_WEATHER) ||
@@ -446,14 +453,7 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
     } else if (control) {
         transport(cr, b->action, state->info.playing);
     } else {
-        const char *label = b->label;
-        if (b->action == ACTION_THEME && state->light)
-            label = "Dark theme";
-
-        if (b->action == ACTION_PRIVACY && state->hidden)
-            label = "Show message text";
-
-        center_text(cr, 0, 0, 22, fg, label);
+        center_text(cr, 0, 0, 22, fg, b->label);
     }
 
     cairo_restore(cr);
@@ -463,7 +463,7 @@ void
 draw_banner(cairo_t *cr, const shell_state *state, const NotificationItem *note)
 {
     unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
-    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    unsigned accent = state->accent;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
 

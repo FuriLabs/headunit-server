@@ -4,6 +4,7 @@
  */
 
 #include "widgets.h"
+#include "settings.h"
 
 static void
 draw_map(cairo_t *cr, const shell_state *state, int x, int y, int w, int h)
@@ -11,7 +12,7 @@ draw_map(cairo_t *cr, const shell_state *state, int x, int y, int w, int h)
     unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
-    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    unsigned accent = state->accent;
     double left, top, right, bottom;
     cairo_clip_extents(cr, &left, &top, &right, &bottom);
     if (left >= x + w || right <= x || top >= y + h || bottom <= y)
@@ -102,7 +103,7 @@ draw_notification_list(cairo_t *cr, const shell_state *state, const Motion *moti
     unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
-    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    unsigned accent = state->accent;
 
     rounded_rect(cr, 864, 392, 400, 232, 32, card);
     const NotificationInfo *notes = &state->note;
@@ -188,7 +189,7 @@ draw_sidebar(cairo_t *cr, const shell_state *state, const Motion *motion, double
     unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
-    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    unsigned accent = state->accent;
 
     double left, top, right, bottom;
     cairo_clip_extents(cr, &left, &top, &right, &bottom);
@@ -240,7 +241,7 @@ draw_media(cairo_t *cr, const shell_state *state)
     unsigned button = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
-    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    unsigned accent = state->accent;
 
     rounded_rect(cr, 16, 16, 1248, 608, 32, card);
     text(cr, 64, 90, 38, fg, "Media", TRUE);
@@ -262,7 +263,7 @@ draw_telephony(cairo_t *cr, const shell_state *state)
     unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
-    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    unsigned accent = state->accent;
     const char *status = *call->error ? call->error : call->busy ? "Connecting…" : "";
 
     rounded_rect(cr, 16, 16, 1248, 608, 32, card);
@@ -367,7 +368,7 @@ draw_weather(cairo_t *cr, const shell_state *state)
     unsigned fill = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
-    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    unsigned accent = state->accent;
 
     rounded_rect(cr, 16, 16, 1248, 608, 32, card);
     if (!*w->temperature) {
@@ -424,7 +425,7 @@ draw_calendar(cairo_t *cr, const shell_state *state)
     unsigned fill = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
-    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    unsigned accent = state->accent;
     unsigned ink = state->light ? LIGHT_CARD : COLOR_BG;
     char title[128];
     GDate today = { 0 };
@@ -511,26 +512,13 @@ draw_calendar(cairo_t *cr, const shell_state *state)
 }
 
 static void
-draw_settings(cairo_t *cr, const shell_state *state)
-{
-    unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
-    unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
-    unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
-
-    rounded_rect(cr, 16, 16, 1248, 608, 32, card);
-    text(cr, 64, 90, 38, fg, "Settings", TRUE);
-    text(cr, 64, 158, 26, dim, "Display and privacy", FALSE);
-    text(cr, 64, 390, 22, dim, "Connection", FALSE);
-    text(cr, 64, 438, 26, fg, state->status, TRUE);
-}
-
-static void
 draw_power(cairo_t *cr, const shell_state *state)
 {
     BatteryInfo info = battery_get_info(state->battery);
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
-    unsigned accent = state->light ? LIGHT_ACCENT : COLOR_ACCENT;
+    unsigned accent = state->accent;
     char level[16] = "-";
+
     if (info.available)
         g_snprintf(level, sizeof level, "%d%%", info.percentage);
 
@@ -553,8 +541,8 @@ render_page(cairo_t *cr, const shell_state *state, const Motion *motion, double 
 {
     switch (state->page) {
     case PAGE_HOME:
-        draw_map(cr, state, 16, 16, 832 + (int)shift, 608);
-        cairo_translate(cr, shift, 0);
+        draw_map(cr, state, state->right_hand ? 432 - (int)shift : 16, 16, 832 + (int)shift, 608);
+        cairo_translate(cr, state->right_hand ? -848 - shift : shift, 0);
         draw_sidebar(cr, state, motion, rows);
         break;
     case PAGE_MEDIA:
@@ -581,6 +569,8 @@ render_page(cairo_t *cr, const shell_state *state, const Motion *motion, double 
         draw_weather(cr, state);
         break;
     case PAGE_SETTINGS:
+    case PAGE_DRIVING:
+    case PAGE_ABOUT:
         draw_settings(cr, state);
         break;
     }
@@ -637,7 +627,10 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
     gboolean rows = moving(cache->last, motion->rows_start, 180) ||
                     state->note.highlight != old->note.highlight;
     gboolean bell = !!state->note.count != !!old->note.count;
-    gboolean full = cache->target != surface || motion->page_start == now || state->hidden != old->hidden ||
+    int sidebar = state->right_hand ? 0 : 856;
+    gboolean full = state->wallpaper_revision != old->wallpaper_revision ||
+                    state->right_hand != old->right_hand || state->accent != old->accent ||
+                    cache->target != surface || motion->page_start == now || state->hidden != old->hidden ||
                     state->light != old->light || state->page != old->page;
     gboolean page = full || moving(cache->last, motion->page_start, 260);
 
@@ -654,7 +647,7 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
     if (input && (old->pressed >= FIRST_ROW || state->pressed >= FIRST_ROW ||
                   old->focus >= FIRST_ROW || state->focus >= FIRST_ROW)) {
         if (state->page == PAGE_HOME)
-            invalidate(cache->page, surface, 856, 0, 424, 634);
+            invalidate(cache->page, surface, sidebar, 0, 424, 634);
         else
             page = TRUE;
     }
@@ -662,12 +655,12 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
     switch (state->page) {
     case PAGE_HOME:
         if (moving(cache->last, motion->expand_start, 240))
-            invalidate(cache->page, surface, 856, 0, 424, 634);
+            invalidate(cache->page, surface, sidebar, 0, 424, 634);
         else if (music_changed(&state->info, &old->info))
-            invalidate(cache->page, surface, 856, 0, 424, state->list_hidden ? 634 : 384);
+            invalidate(cache->page, surface, sidebar, 0, 424, state->list_hidden ? 634 : 384);
 
         if (rows && !state->list_hidden)
-            invalidate(cache->page, surface, 856, 384, 424, 250);
+            invalidate(cache->page, surface, sidebar, 384, 424, 250);
         break;
     case PAGE_MEDIA:
         page |= music_changed(&state->info, &old->info);
@@ -686,7 +679,10 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
                 state->event_count != old->event_count;
         break;
     case PAGE_SETTINGS:
-        page |= strcmp(old->status, state->status) != 0;
+    case PAGE_DRIVING:
+    case PAGE_ABOUT:
+        page |= strcmp(old->status, state->status) != 0 || state->theme != old->theme ||
+                state->system_accent != old->system_accent || state->system_wallpaper != old->system_wallpaper;
         break;
     case PAGE_WEATHER:
         page |= forecast;
@@ -718,10 +714,10 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
     if (moving(cache->last, motion->list_start, 200))
         invalidate(cache->output, surface, 0, 0, SHELL_WIDTH, 634);
     else if (state->list_open && rows)
-        invalidate(cache->output, surface, 856, 384, 424, 250);
+        invalidate(cache->output, surface, sidebar, 384, 424, 250);
 
     if (moving(cache->last, motion->banner_start, 230))
-        invalidate(cache->output, surface, 40, 0, 700, 196);
+        invalidate(cache->output, surface, state->right_hand ? 544 : 40, 0, 700, 196);
 
     if (cache->target != surface) {
         g_clear_pointer(&cache->target, cairo_surface_destroy);

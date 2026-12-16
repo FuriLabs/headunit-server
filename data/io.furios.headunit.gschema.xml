@@ -1,0 +1,30 @@
+<schemalist>
+  <enum id="io.furios.headunit.Theme">
+    <value nick="system" value="0"/>
+    <value nick="light" value="1"/>
+    <value nick="dark" value="2"/>
+  </enum>
+
+  <schema id="io.furios.headunit" path="/io/furios/headunit/">
+    <key name="theme" enum="io.furios.headunit.Theme">
+      <default>'system'</default>
+      <summary>Headunit color scheme</summary>
+    </key>
+    <key name="use-system-accent" type="b">
+      <default>true</default>
+      <summary>Use the desktop accent color</summary>
+    </key>
+    <key name="show-wallpaper" type="b">
+      <default>true</default>
+      <summary>Show the desktop wallpaper</summary>
+    </key>
+    <key name="hide-message-text" type="b">
+      <default>false</default>
+      <summary>Hide message text in notifications</summary>
+    </key>
+    <key name="right-hand-drive" type="b">
+      <default>false</default>
+      <summary>Show the map on the right and the sidebar on the left</summary>
+    </key>
+  </schema>
+</schemalist>

@@ -4,6 +4,7 @@
  */
 
 #include "animation.h"
+#include "settings.h"
 
 static const shell_button dock[] = {
     { 24, 644, 68, 60, NULL, ACTION_LAUNCHER },
@@ -66,11 +67,6 @@ static const shell_button media_buttons[] = {
     { 940, 390, 180, 84, NULL, ACTION_NEXT }
 };
 
-static const shell_button settings_buttons[] = {
-    { 64, 210, 330, 86, "Light theme", ACTION_THEME },
-    { 416, 210, 330, 86, "Hide message text", ACTION_PRIVACY }
-};
-
 static int
 page_buttons(shell_page page, const shell_button **buttons)
 {
@@ -97,8 +93,9 @@ page_buttons(shell_page page, const shell_button **buttons)
         *buttons = media_buttons;
         return G_N_ELEMENTS(media_buttons);
     case PAGE_SETTINGS:
-        *buttons = settings_buttons;
-        return G_N_ELEMENTS(settings_buttons);
+    case PAGE_DRIVING:
+    case PAGE_ABOUT:
+        return settings_buttons(page, buttons);
     default:
         *buttons = NULL;
         return 0;
@@ -383,11 +380,13 @@ activate(shell_state *state, int index)
     case ACTION_NEXT:
         music_command(state->music, "Next");
         break;
-    case ACTION_PRIVACY:
-        state->hidden = !state->hidden;
-        break;
+    case ACTION_SECTION:
     case ACTION_THEME:
-        state->light = !state->light;
+    case ACTION_ACCENT:
+    case ACTION_DRIVING:
+    case ACTION_WALLPAPER:
+    case ACTION_PRIVACY:
+        settings_activate(state, index - FIRST_ROW);
         break;
     }
 }
@@ -400,6 +399,7 @@ shell_new(void)
     for (guint i = 0; i < G_N_ELEMENTS(shell->state.recent); i++)
         shell->state.recent[i] = dock[i + 1].action;
 
+    settings_init(&shell->state);
     shell->state.telephony = telephony_new();
     shell->state.battery = battery_new();
     shell->state.calendar = calendar_new();
@@ -423,6 +423,7 @@ shell_free(Shell *shell)
     g_clear_pointer(&shell->damage.output, cairo_region_destroy);
     g_clear_pointer(&shell->motion.frame, cairo_surface_destroy);
     g_clear_pointer(&shell->motion.outgoing, cairo_surface_destroy);
+    settings_free(&shell->state);
     notifications_free(shell->state.notifications);
     telephony_free(shell->state.telephony);
     battery_free(shell->state.battery);
@@ -465,8 +466,10 @@ shell_touch(Shell *shell, headunit_touch_action action, int x, int y)
     g_mutex_lock(&shell->lock);
     shell_state *state = &shell->state;
     gboolean visible = state->list_open || (state->page == PAGE_HOME && !state->list_hidden);
-    int target = visible ? notification_hit(x, y) : 0;
-    if (banner_visible(state) && x >= 48 && x < 728 && y >= state->banner_y && y < state->banner_y + 142)
+    int side_x = state->right_hand ? x + 848 : x;
+    int banner_x = state->right_hand ? x - 504 : x;
+    int target = visible ? notification_hit(side_x, y) : 0;
+    if (banner_visible(state) && banner_x >= 48 && banner_x < 728 && y >= state->banner_y && y < state->banner_y + 142)
         target = -1;
 
     if (action == HEADUNIT_TOUCH_DOWN) {
@@ -507,7 +510,8 @@ shell_touch(Shell *shell, headunit_touch_action action, int x, int y)
     if (state->page == PAGE_HOME && state->list_hidden && y < 638)
         button_y -= 248;
 
-    int hit = hit_button(state->page, x, button_y);
+    int button_x = state->page == PAGE_HOME && y < 638 ? side_x : x;
+    int hit = hit_button(state->page, button_x, button_y);
     if (state->page == PAGE_CALENDAR && hit < 0)
         hit = calendar_hit(&state->date, x, y);
 
@@ -641,6 +645,12 @@ shell_key(Shell *shell, uint32_t keycode, int down)
         activate(state, 0);
         break;
     case 4: /* Back */
+        if (state->page == PAGE_DRIVING || state->page == PAGE_ABOUT) {
+            state->page = PAGE_SETTINGS;
+            state->focus = FIRST_ROW;
+            break;
+        }
+
         if (state->page == PAGE_DRAWER) {
             activate(state, 0);
             break;
@@ -730,6 +740,9 @@ shell_render(Shell *shell, cairo_surface_t *surface)
             live->event_offset = 0;
     }
 
+    settings_update(live);
+    live->width = cairo_image_surface_get_width(surface);
+    live->height = cairo_image_surface_get_height(surface);
     notifications_snapshot(live->notifications, &live->note);
     shell_state state = shell->state;
     g_mutex_unlock(&shell->lock);

@@ -42,7 +42,9 @@ typedef enum {
     PAGE_DRAWER,
     PAGE_BATTERY,
     PAGE_WEATHER,
-    PAGE_CALENDAR
+    PAGE_CALENDAR,
+    PAGE_DRIVING,
+    PAGE_ABOUT
 } shell_page;
 
 typedef enum {
@@ -54,7 +56,11 @@ typedef enum {
     ACTION_PREVIOUS,
     ACTION_PLAY,
     ACTION_NEXT,
+    ACTION_SECTION,
     ACTION_THEME,
+    ACTION_ACCENT,
+    ACTION_DRIVING,
+    ACTION_WALLPAPER,
     ACTION_PRIVACY,
     ACTION_CALENDAR,
     ACTION_MONTH_PREV,
@@ -82,9 +88,21 @@ typedef struct {
     shell_action action;
 } shell_button;
 
+typedef struct preferences Preferences;
+
 typedef struct {
     shell_page page;
     shell_page previous_page;
+    Preferences *preferences;
+    int theme;
+    gboolean system_accent;
+    unsigned accent;
+    gboolean right_hand;
+    gboolean system_wallpaper;
+    cairo_surface_t *wallpaper;
+    guint wallpaper_revision;
+    int width;
+    int height;
     shell_action recent[3];
     gboolean light;
     Telephony *telephony;
