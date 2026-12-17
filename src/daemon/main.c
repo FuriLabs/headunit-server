@@ -69,6 +69,7 @@ run(Shell *shell,
                 break;
             }
 
+            shell_suspend(shell);
             session_free(session);
             session = NULL;
             encoder_free(encoder);

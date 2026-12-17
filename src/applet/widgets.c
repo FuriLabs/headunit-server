@@ -346,6 +346,27 @@ draw_app_icon(cairo_t *cr, const shell_state *state, shell_action action, unsign
             rounded_rect(cr, x - 2, 3, 4, 4, 1, fg);
 
         break;
+    case ACTION_MOTION:
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, 0, 2, 16, G_PI * 0.75, G_PI * 2.25);
+        cairo_stroke(cr);
+
+        for (int i = -2; i <= 2; i++) {
+            cairo_save(cr);
+            cairo_translate(cr, 0, 2);
+            cairo_rotate(cr, i * G_PI / 4);
+            cairo_move_to(cr, 0, -16);
+            cairo_line_to(cr, 0, -13);
+            cairo_stroke(cr);
+            cairo_restore(cr);
+        }
+
+        cairo_arc(cr, 0, 2, 3, 0, 2 * G_PI);
+        cairo_fill(cr);
+        cairo_move_to(cr, 0, 2);
+        cairo_line_to(cr, 6, -7);
+        cairo_stroke(cr);
+        break;
     case ACTION_BATTERY:
         rounded_path(cr, -17, -10, 30, 20, 4);
         cairo_stroke(cr);
@@ -406,6 +427,7 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
                    (action == ACTION_NAVIGATION && (state->page == PAGE_HOME || state->page == PAGE_NAVIGATION)) ||
                    (action == ACTION_MEDIA && state->page == PAGE_MEDIA) ||
                    (action == ACTION_SETTINGS && settings) ||
+                   (action == ACTION_MOTION && state->page == PAGE_MOTION) ||
                    (action == ACTION_BATTERY && state->page == PAGE_BATTERY) ||
                    (action == ACTION_TELEPHONY && state->page >= PAGE_TELEPHONY && state->page <= PAGE_RING) ||
                    (action == ACTION_WEATHER && state->page == PAGE_WEATHER) ||
@@ -420,7 +442,7 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
     if (tile) {
         static const unsigned colors[] = {
             0x2669cc, 0xac427e, 0x11805e, 0x356797,
-            0x6955ba, 0xb44c34, 0x157477, 0x495d74
+            0x007b83, 0x6955ba, 0xb44c34, 0x157477, 0x495d74
         };
 
         fill = colors[index - FIRST_ROW];

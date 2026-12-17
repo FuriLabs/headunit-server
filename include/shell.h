@@ -31,6 +31,14 @@ void
 shell_free(Shell *shell);
 
 /**
+ * Release active sensors while projection is disconnected.
+ *
+ * @param shell Shell instance
+ */
+void
+shell_suspend(Shell *shell);
+
+/**
  * Render the shell into an RGB24 image surface of any supported size.
  *
  * @param shell Shell instance

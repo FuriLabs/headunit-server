@@ -17,14 +17,15 @@ static const shell_button dock[] = {
 };
 
 static const shell_button apps[] = {
-    { 108, 94, 200, 200, NULL, ACTION_NAVIGATION },
-    { 396, 94, 200, 200, NULL, ACTION_MEDIA },
-    { 684, 94, 200, 200, NULL, ACTION_TELEPHONY },
-    { 972, 94, 200, 200, NULL, ACTION_WEATHER },
-    { 108, 346, 200, 200, NULL, ACTION_CALENDAR },
-    { 396, 346, 200, 200, NULL, ACTION_NOTIFICATIONS },
-    { 684, 346, 200, 200, NULL, ACTION_BATTERY },
-    { 972, 346, 200, 200, NULL, ACTION_SETTINGS }
+    { 60, 94, 200, 200, NULL, ACTION_NAVIGATION },
+    { 300, 94, 200, 200, NULL, ACTION_MEDIA },
+    { 540, 94, 200, 200, NULL, ACTION_TELEPHONY },
+    { 780, 94, 200, 200, NULL, ACTION_WEATHER },
+    { 1020, 94, 200, 200, NULL, ACTION_MOTION },
+    { 180, 346, 200, 200, NULL, ACTION_CALENDAR },
+    { 420, 346, 200, 200, NULL, ACTION_NOTIFICATIONS },
+    { 660, 346, 200, 200, NULL, ACTION_BATTERY },
+    { 900, 346, 200, 200, NULL, ACTION_SETTINGS }
 };
 
 static const shell_button calendar_buttons[] = {
@@ -401,6 +402,9 @@ activate(shell_state *state, int index)
         }
 
         break;
+    case ACTION_MOTION:
+        state->page = PAGE_MOTION;
+        break;
     case ACTION_BATTERY:
         state->page = PAGE_BATTERY;
         break;
@@ -468,12 +472,21 @@ shell_free(Shell *shell)
     settings_free(&shell->state);
     notifications_free(shell->state.notifications);
     telephony_free(shell->state.telephony);
+    motion_sensor_free(shell->state.sensor);
     battery_free(shell->state.battery);
     calendar_free(shell->state.calendar);
     weather_free(shell->state.weather);
     music_free(shell->state.music);
     g_mutex_clear(&shell->lock);
     g_free(shell);
+}
+
+void
+shell_suspend(Shell *shell)
+{
+    g_mutex_lock(&shell->lock);
+    g_clear_pointer(&shell->state.sensor, motion_sensor_free);
+    g_mutex_unlock(&shell->lock);
 }
 
 void
@@ -635,11 +648,11 @@ shell_key(Shell *shell, uint32_t keycode, int down)
 
     if (state->page == PAGE_DRAWER && state->focus >= FIRST_ROW &&
         (keycode == 19 || keycode == 20)) {
-        int row = (state->focus - FIRST_ROW) / 4;
-        if (keycode == 20 && row == 1)
-            state->focus = 0;
+        int index = state->focus - FIRST_ROW;
+        if (index < 5)
+            state->focus = FIRST_ROW + 5 + MIN(index, 3);
         else
-            state->focus += row ? -4 : 4;
+            state->focus = keycode == 20 ? 0 : state->focus - 5;
 
         state->pressed = -1;
         g_mutex_unlock(&shell->lock);
@@ -800,6 +813,15 @@ shell_render(Shell *shell, cairo_surface_t *surface)
         live->event_count = events ? events->len : 0;
         if (live->event_offset >= live->event_count)
             live->event_offset = 0;
+    }
+
+    if (live->page == PAGE_MOTION) {
+        if (!live->sensor)
+            live->sensor = motion_sensor_new();
+
+        live->readings = motion_sensor_read(live->sensor);
+    } else {
+        g_clear_pointer(&live->sensor, motion_sensor_free);
     }
 
     settings_update(live);

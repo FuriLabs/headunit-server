@@ -9,6 +9,7 @@
 #include "shell.h"
 #include "battery.h"
 #include "calendar.h"
+#include "motion.h"
 #include "music.h"
 #include "telephony.h"
 #include "notifications.h"
@@ -41,6 +42,7 @@ typedef enum {
     PAGE_RING,
     PAGE_DRAWER,
     PAGE_BATTERY,
+    PAGE_MOTION,
     PAGE_WEATHER,
     PAGE_CALENDAR,
     PAGE_DRIVING,
@@ -50,6 +52,7 @@ typedef enum {
 typedef enum {
     ACTION_LAUNCHER,
     ACTION_BATTERY,
+    ACTION_MOTION,
     ACTION_MEDIA,
     ACTION_NAVIGATION,
     ACTION_SETTINGS,
@@ -120,6 +123,8 @@ typedef struct {
     gboolean dragging;
     Contact selected;
     Battery *battery;
+    MotionSensor *sensor;
+    MotionInfo readings;
     Calendar *calendar;
     const CalendarMonth *month;
     GDate date;

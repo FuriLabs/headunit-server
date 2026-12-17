@@ -678,6 +678,9 @@ render_page(cairo_t *cr, const shell_state *state, const Motion *motion, double 
         break;
     case PAGE_DRAWER:
         break;
+    case PAGE_MOTION:
+        draw_motion(cr, &state->readings, state->light, state->accent);
+        break;
     case PAGE_BATTERY:
         draw_power(cr, state);
         break;
@@ -823,6 +826,14 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
         break;
     case PAGE_WEATHER:
         page |= forecast;
+        break;
+    case PAGE_MOTION:
+        if (state->readings.heading != old->readings.heading || state->readings.status != old->readings.status)
+            invalidate(cache->page, surface, 0, 0, 640, 634);
+
+        if (state->readings.speed != old->readings.speed || state->readings.status != old->readings.status)
+            invalidate(cache->page, surface, 640, 0, 640, 634);
+
         break;
     case PAGE_BATTERY:
         page |= power;
