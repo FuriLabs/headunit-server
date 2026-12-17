@@ -199,24 +199,53 @@ draw_progress(cairo_t *cr, const shell_state *state, double x, double y, double 
         rounded_rect(cr, x, y, filled, 6, MIN(3.0, filled / 2), state->accent);
 }
 
-static void
-draw_sidebar(cairo_t *cr, const shell_state *state, const Motion *motion, double rows)
+static const char *
+call_title(const CallInfo *call)
 {
-    unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
+    if (!strcmp(call->state, "incoming"))
+        return "Incoming call";
+    if (!strcmp(call->state, "waiting"))
+        return "Call waiting";
+    if (!strcmp(call->state, "dialing"))
+        return "Dialing...";
+    if (!strcmp(call->state, "alerting"))
+        return "Ringing...";
+    if (!strcmp(call->state, "held"))
+        return "On hold";
+
+    return "In call";
+}
+
+static void
+draw_home_call(cairo_t *cr, const shell_state *state, double expand)
+{
+    const CallInfo *call = &state->call;
+    unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
+    unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
+    const char *name = *call->name ? call->name : call->number;
+    text(cr, 888, 60, 24, state->accent, call_title(call), TRUE);
+
+    double radius = 28 + 50 * expand;
+    double x = 916 + 148 * expand;
+    double y = 119 + 78 * expand;
+    rounded_rect(cr, x - radius, y - radius, radius * 2, radius * 2, radius, state->accent);
+    g_autofree char *initial = *call->name ? g_utf8_substring(call->name, 0, 1) : g_strdup("?");
+    center_text(cr, x, y, radius, state->light ? LIGHT_CARD : COLOR_BG, initial);
+
+    media_label(cr, 888, 192 + 212 * expand, 29, fg, name, TRUE);
+    if (*call->error || call->busy || *call->name) {
+        const char *detail = *call->error ? call->error : call->busy ? "Connecting..." : call->number;
+        media_label(cr, 888, 233 + 219 * expand, 21, dim, detail, FALSE);
+    }
+}
+
+static void
+draw_home_music(cairo_t *cr, const shell_state *state, double expand)
+{
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
     unsigned accent = state->accent;
 
-    double left, top, right, bottom;
-    cairo_clip_extents(cr, &left, &top, &right, &bottom);
-    double expand = motion->expansion;
-    if (expand == 0 && top >= 384) {
-        draw_notification_list(cr, state, motion, rows);
-        return;
-    }
-
-    rounded_rect(cr, 1064 - SIDEBAR_WIDTH / 2, 0, SIDEBAR_WIDTH,
-                 384 + (DASHBOARD_HEIGHT - 384) * expand, 32, card);
     text(cr, 888, 60, 24, accent, "Music", TRUE);
     double reveal = MAX(0.0, 2 * expand - 1);
     int label_x = state->info.art ? 1012 - 124 * reveal : 888;
@@ -244,6 +273,26 @@ draw_sidebar(cairo_t *cr, const shell_state *state, const Motion *motion, double
     media_label(cr, 888, 226 + 246 * expand, 20, dim, state->info.status, FALSE);
 
     draw_progress(cr, state, 888, 244 + 248 * expand, 352);
+}
+
+static void
+draw_sidebar(cairo_t *cr, const shell_state *state, const Motion *motion, double rows)
+{
+    unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
+    double left, top, right, bottom;
+    cairo_clip_extents(cr, &left, &top, &right, &bottom);
+    double expand = motion->expansion;
+    if (expand == 0 && top >= 384) {
+        draw_notification_list(cr, state, motion, rows);
+        return;
+    }
+
+    rounded_rect(cr, 1064 - SIDEBAR_WIDTH / 2, 0, SIDEBAR_WIDTH,
+                 384 + (DASHBOARD_HEIGHT - 384) * expand, 32, card);
+    if (*state->call.path)
+        draw_home_call(cr, state, expand);
+    else
+        draw_home_music(cr, state, expand);
 
     if (expand < 1 && bottom > 384) {
         cairo_save(cr);
@@ -279,6 +328,42 @@ draw_media(cairo_t *cr, const shell_state *state)
 }
 
 static void
+draw_recent(cairo_t *cr, const shell_state *state, const CallDetails *details,
+            int y, unsigned fg)
+{
+    gboolean missed = !strcmp(details->direction, "missed");
+    gboolean rejected = !strcmp(details->direction, "rejected");
+    gboolean cancelled = !strcmp(details->direction, "cancelled");
+    gboolean outgoing = !strcmp(details->direction, "outgoing") || cancelled;
+    const char *label = missed ? "Missed" : rejected ? "Rejected" : cancelled ? "Cancelled" :
+                        outgoing ? "Outgoing" : "Incoming";
+    unsigned color = missed ? (state->light ? 0xb32838 : 0xff9299) : fg;
+
+    cairo_save(cr);
+    cairo_translate(cr, 96, y + 46);
+    if (!outgoing)
+        cairo_rotate(cr, G_PI);
+
+    set_color(cr, color);
+    cairo_set_line_width(cr, 3);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_move_to(cr, -10, 10);
+    cairo_line_to(cr, 10, -10);
+    cairo_line_to(cr, -5, -10);
+    cairo_move_to(cr, 10, -10);
+    cairo_line_to(cr, 10, 5);
+    cairo_stroke(cr);
+    cairo_restore(cr);
+
+    text(cr, 132, y + 70, 19, color, label, FALSE);
+    if (*details->date) {
+        g_autofree char *time = format_clock(details->minute, state->clock_12h);
+        text(cr, 788, y + 54, 21, fg, details->date, FALSE);
+        text(cr, 1012, y + 54, 21, fg, time, FALSE);
+    }
+}
+
+static void
 draw_telephony(cairo_t *cr, const shell_state *state)
 {
     const CallInfo *call = &state->call;
@@ -286,12 +371,11 @@ draw_telephony(cairo_t *cr, const shell_state *state)
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
     unsigned accent = state->accent;
-    const char *status = *call->error ? call->error : call->busy ? "Connecting…" : "";
+    const char *status = *call->error ? call->error : call->busy ? "Connecting..." : "";
 
     rounded_rect(cr, 16, 16, 1248, 608, 32, card);
     if (state->page == PAGE_TELEPHONY) {
         const ContactPage *page = &state->contacts;
-        text(cr, 64, 90, 38, fg, "Contacts", TRUE);
 
         if (!page->total) {
             center_text(cr, 640, 348, 30, dim, page->status);
@@ -309,8 +393,8 @@ draw_telephony(cairo_t *cr, const shell_state *state)
             if (y >= LIST_TOP + LIST_HEIGHT)
                 break;
 
-            int index = FIRST_ROW + row;
-            gboolean pressed = state->pressed == index;
+            int index = PHONE_ROW + row;
+            gboolean pressed = state->pressed == index && *contact->number;
             unsigned fill = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
             unsigned ink = state->light ? LIGHT_CARD : COLOR_BG;
 
@@ -319,10 +403,18 @@ draw_telephony(cairo_t *cr, const shell_state *state)
 
             rounded_rect(cr, 51, y + 3, 1170, 86, 19, pressed ? accent : fill);
             cairo_save(cr);
-            cairo_rectangle(cr, 82, y + 4, 1070, 84);
+            cairo_rectangle(cr, 82, y + 4, state->recents ? 682 : 1070, 84);
             cairo_clip(cr);
-            text(cr, 82, y + 55, 26, pressed ? ink : fg, contact->name, TRUE);
+            text(cr, state->recents ? 132 : 82, y + (state->recents ? 39 : 55),
+                 26, pressed ? ink : fg, contact->name, TRUE);
             cairo_restore(cr);
+
+            if (state->recents)
+                draw_recent(cr, state, &page->details[i], y, pressed ? ink : dim);
+
+            if (!*contact->number)
+                continue;
+
             set_color(cr, pressed ? ink : accent);
             cairo_set_line_width(cr, 3);
             cairo_move_to(cr, 1174, y + 36);
@@ -354,18 +446,19 @@ draw_telephony(cairo_t *cr, const shell_state *state)
         return;
     }
 
-    const char *title = "In call";
-    if (state->page == PAGE_RING)
-        title = !strcmp(call->state, "waiting") ? "Call waiting" : "Incoming call";
-    else if (!strcmp(call->state, "dialing"))
-        title = "Dialing…";
-    else if (!strcmp(call->state, "alerting"))
-        title = "Ringing…";
-    else if (!strcmp(call->state, "held"))
-        title = "On hold";
-
+    const char *title = call_title(call);
     center_text(cr, 640, 156, 32, accent, title);
-    center_text(cr, 640, 252, strlen(call->number) > 25 ? 32 : 56, fg, call->number);
+    if (*call->name) {
+        cairo_save(cr);
+        cairo_rectangle(cr, 70, 185, 1140, 100);
+        cairo_clip(cr);
+        center_text(cr, 640, 234, 46, fg, call->name);
+        cairo_restore(cr);
+        center_text(cr, 640, 288, 25, dim, call->number);
+    } else {
+        center_text(cr, 640, 252, strlen(call->number) > 25 ? 32 : 56, fg, call->number);
+    }
+
     center_text(cr, 640, 332, 24, dim, status);
 }
 
@@ -513,7 +606,7 @@ draw_calendar(cairo_t *cr, const shell_state *state)
     }
 
     if (!state->event_count) {
-        const char *message = !month ? "Loading calendars…" :
+        const char *message = !month ? "Loading calendars..." :
                               *month->status ? month->status : "No events";
         center_text(cr, 990, 340, 25, dim, message);
         return;
@@ -694,10 +787,11 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
     case PAGE_HOME:
         if (moving(cache->last, motion->expand_start, 240))
             invalidate(cache->page, surface, sidebar, 0, SIDEBAR_WIDTH, 634);
-        else if (music_changed(&state->info, &old->info))
+        else if (memcmp(&state->call, &old->call, sizeof state->call) ||
+                 (!*state->call.path && music_changed(&state->info, &old->info)))
             invalidate(cache->page, surface, sidebar, 0, SIDEBAR_WIDTH, state->list_hidden ? 634 : 384);
 
-        if (progress)
+        if (!*state->call.path && progress)
             invalidate(cache->page, surface, sidebar + 32, state->list_hidden ? 490 : 242, 356, 10);
 
         if (rows && !state->list_hidden)
@@ -712,7 +806,7 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
     case PAGE_CONFIRM:
     case PAGE_LINE:
     case PAGE_RING:
-        page |= state->scroll != old->scroll || state->request != old->request ||
+        page |= state->recents != old->recents || state->scroll != old->scroll || state->request != old->request ||
                 memcmp(&state->call, &old->call, sizeof state->call) ||
                 memcmp(&state->contacts, &old->contacts, sizeof state->contacts) ||
                 memcmp(&state->selected, &old->selected, sizeof state->selected);

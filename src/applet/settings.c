@@ -434,7 +434,7 @@ void
 draw_setting(cairo_t *cr, const shell_state *state, int index)
 {
     int n = index - FIRST_ROW;
-    const shell_button *b = get_button(state->page, index);
+    const shell_button *b = get_button(state, index);
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
     unsigned fill = state->light ? LIGHT_BUTTON : COLOR_BUTTON;

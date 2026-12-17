@@ -41,6 +41,13 @@ G_STATIC_ASSERT(G_N_ELEMENTS(dock) == FIRST_ROW);
 
 G_STATIC_ASSERT(CONTACT_PAGE_SIZE >= LIST_HEIGHT / ROW_HEIGHT + 1);
 
+static const shell_button phone_tabs[] = {
+    { 48, 40, 222, 64, "Contacts", ACTION_CONTACTS },
+    { 286, 40, 222, 64, "Recents", ACTION_RECENTS }
+};
+
+G_STATIC_ASSERT(FIRST_ROW + G_N_ELEMENTS(phone_tabs) == PHONE_ROW);
+
 static const shell_button confirm_buttons[] = {
     { 324, 406, 288, 88, "Cancel", ACTION_CANCEL },
     { 668, 406, 288, 88, "Call", ACTION_DIAL }
@@ -61,15 +68,34 @@ static const shell_button home_buttons[] = {
     { 1132, 270, 104, 70, NULL, ACTION_NEXT }
 };
 
+static const shell_button home_call_buttons[] = {
+    { 884, 270, 164, 70, "Details", ACTION_TELEPHONY },
+    { 1064, 270, 180, 70, "End call", ACTION_HANGUP }
+};
+
+static const shell_button home_ring_buttons[] = {
+    { 884, 270, 164, 70, "Answer", ACTION_ANSWER },
+    { 1064, 270, 180, 70, "Decline", ACTION_HANGUP }
+};
+
 static const shell_button media_buttons[] = {
     { 540, 390, 180, 84, NULL, ACTION_PREVIOUS },
     { 740, 390, 180, 84, NULL, ACTION_PLAY },
     { 940, 390, 180, 84, NULL, ACTION_NEXT }
 };
 
-static int
-page_buttons(shell_page page, const shell_button **buttons)
+static shell_page
+call_page(const CallInfo *info)
 {
+    if (!strcmp(info->state, "incoming") || !strcmp(info->state, "waiting"))
+        return PAGE_RING;
+    return *info->path ? PAGE_LINE : PAGE_TELEPHONY;
+}
+
+static int
+page_buttons(const shell_state *state, const shell_button **buttons)
+{
+    shell_page page = state->page;
     switch (page) {
     case PAGE_DRAWER:
         *buttons = apps;
@@ -77,6 +103,9 @@ page_buttons(shell_page page, const shell_button **buttons)
     case PAGE_CALENDAR:
         *buttons = calendar_buttons;
         return G_N_ELEMENTS(calendar_buttons);
+    case PAGE_TELEPHONY:
+        *buttons = phone_tabs;
+        return G_N_ELEMENTS(phone_tabs);
     case PAGE_CONFIRM:
         *buttons = confirm_buttons;
         return G_N_ELEMENTS(confirm_buttons);
@@ -87,6 +116,16 @@ page_buttons(shell_page page, const shell_button **buttons)
         *buttons = line_buttons;
         return G_N_ELEMENTS(line_buttons);
     case PAGE_HOME:
+        if (call_page(&state->call) == PAGE_RING) {
+            *buttons = home_ring_buttons;
+            return G_N_ELEMENTS(home_ring_buttons);
+        }
+
+        if (*state->call.path) {
+            *buttons = home_call_buttons;
+            return G_N_ELEMENTS(home_call_buttons);
+        }
+
         *buttons = home_buttons;
         return G_N_ELEMENTS(home_buttons);
     case PAGE_MEDIA:
@@ -103,10 +142,10 @@ page_buttons(shell_page page, const shell_button **buttons)
 }
 
 const shell_button *
-get_button(shell_page page, int index)
+get_button(const shell_state *state, int index)
 {
     const shell_button *buttons;
-    int count = page_buttons(page, &buttons);
+    int count = page_buttons(state, &buttons);
 
     if (index < 0)
         return NULL;
@@ -118,31 +157,23 @@ get_button(shell_page page, int index)
 }
 
 int
-button_count(shell_page page)
+button_count(const shell_state *state)
 {
     const shell_button *buttons;
-    return G_N_ELEMENTS(dock) + page_buttons(page, &buttons);
+    return G_N_ELEMENTS(dock) + page_buttons(state, &buttons);
 }
 
 static int
-hit_button(shell_page page, int x, int y)
+hit_button(const shell_state *state, int x, int y)
 {
-    for (int i = 0; i < button_count(page); i++) {
-        const shell_button *button = get_button(page, i);
+    for (int i = 0; i < button_count(state); i++) {
+        const shell_button *button = get_button(state, i);
         if (x >= button->x && x < button->x + button->w &&
             y >= button->y && y < button->y + button->h)
             return i;
     }
 
     return -1;
-}
-
-static shell_page
-call_page(const CallInfo *info)
-{
-    if (!strcmp(info->state, "incoming") || !strcmp(info->state, "waiting"))
-        return PAGE_RING;
-    return *info->path ? PAGE_LINE : PAGE_TELEPHONY;
 }
 
 gboolean
@@ -180,7 +211,7 @@ contact_at(const shell_state *state, int x, int y)
         return -1;
 
     int row = (state->scroll + y - LIST_TOP) / ROW_HEIGHT;
-    return row < (int)state->contacts.total ? FIRST_ROW + row : -1;
+    return row < (int)state->contacts.total ? PHONE_ROW + row : -1;
 }
 
 int
@@ -268,8 +299,8 @@ activate(shell_state *state, int index)
         return;
     }
 
-    if (state->page == PAGE_TELEPHONY && index >= FIRST_ROW) {
-        int row = index - FIRST_ROW - (int)state->contacts.offset;
+    if (state->page == PAGE_TELEPHONY && index >= PHONE_ROW) {
+        int row = index - PHONE_ROW - (int)state->contacts.offset;
         if (row < 0 || row >= CONTACT_PAGE_SIZE || !*state->contacts.rows[row].number ||
             state->call.busy || state->request != CALL_NONE)
             return;
@@ -280,7 +311,7 @@ activate(shell_state *state, int index)
         return;
     }
 
-    const shell_button *button = get_button(state->page, index);
+    const shell_button *button = get_button(state, index);
     if (!button || !call_enabled(state, button))
         return;
 
@@ -306,6 +337,7 @@ activate(shell_state *state, int index)
                 state->list_open = TRUE;
             break;
         }
+
         if (state->page == PAGE_HOME)
             state->list_hidden = !state->list_hidden;
         else
@@ -335,6 +367,15 @@ activate(shell_state *state, int index)
     case ACTION_TELEPHONY:
         state->page = call_page(&state->call);
         break;
+    case ACTION_CONTACTS:
+    case ACTION_RECENTS:
+        if (state->recents != (action == ACTION_RECENTS)) {
+            state->recents = action == ACTION_RECENTS;
+            state->scroll = 0;
+            state->tracking = FALSE;
+            state->contacts = (ContactPage){ 0 };
+        }
+        break;
     case ACTION_CANCEL:
         state->page = PAGE_TELEPHONY;
         state->focus = 0;
@@ -358,6 +399,7 @@ activate(shell_state *state, int index)
             state->page = PAGE_DRAWER;
             state->focus = FIRST_ROW;
         }
+
         break;
     case ACTION_BATTERY:
         state->page = PAGE_BATTERY;
@@ -514,7 +556,7 @@ shell_touch(Shell *shell, headunit_touch_action action, int x, int y)
         button_y -= 248;
 
     int button_x = state->page == PAGE_HOME && y < 638 ? side_x : x;
-    int hit = hit_button(state->page, button_x, button_y);
+    int hit = hit_button(state, button_x, button_y);
     if (state->page == PAGE_CALENDAR && hit < 0)
         hit = calendar_hit(&state->date, x, y);
 
@@ -604,19 +646,27 @@ shell_key(Shell *shell, uint32_t keycode, int down)
         return;
     }
 
-    int count = button_count(state->page);
+    int count = button_count(state);
     if (state->page == PAGE_CALENDAR && state->event_count <= AGENDA_ROWS)
         count -= 2;
 
     state->tracking = FALSE;
     if (state->page == PAGE_TELEPHONY && state->contacts.total &&
         (keycode == 19 || keycode == 20)) {
-        int row = state->focus - FIRST_ROW;
+        int row = state->focus - PHONE_ROW;
+        if (row == 0 && keycode == 19) {
+            state->focus = FIRST_ROW + state->recents;
+            state->pressed = -1;
+            g_mutex_unlock(&shell->lock);
+            return;
+        }
+
         if (row < 0)
             row = state->scroll / ROW_HEIGHT;
         else
             row = CLAMP(row + (keycode == 19 ? -1 : 1), 0, (int)state->contacts.total - 1);
-        state->focus = FIRST_ROW + row;
+
+        state->focus = PHONE_ROW + row;
         state->scroll = CLAMP(state->scroll, (row + 1) * ROW_HEIGHT - LIST_HEIGHT,
                               row * ROW_HEIGHT);
         state->pressed = -1;
@@ -624,7 +674,7 @@ shell_key(Shell *shell, uint32_t keycode, int down)
         return;
     }
 
-    if (state->page == PAGE_TELEPHONY && state->focus >= FIRST_ROW &&
+    if (state->page == PAGE_TELEPHONY && state->focus >= PHONE_ROW &&
         (keycode == 21 || keycode == 22))
         state->focus = 0;
 
@@ -692,24 +742,24 @@ shell_render(Shell *shell, cairo_surface_t *surface)
     if (live->page == PAGE_TELEPHONY || live->page == PAGE_CONFIRM) {
         guint revision = live->contacts.revision;
         live->contacts.offset = live->scroll / ROW_HEIGHT;
-        telephony_contacts(live->telephony, &live->contacts);
+        telephony_contacts(live->telephony, live->recents, &live->contacts);
         live->scroll = MIN(live->scroll, scroll_limit(live));
 
         if (live->contacts.total && live->contacts.offset != (guint)(live->scroll / ROW_HEIGHT)) {
             live->contacts.offset = live->scroll / ROW_HEIGHT;
-            telephony_contacts(live->telephony, &live->contacts);
+            telephony_contacts(live->telephony, live->recents, &live->contacts);
         }
 
         if (revision != live->contacts.revision || !live->contacts.total) {
             live->tracking = FALSE;
-            if (live->focus >= FIRST_ROW)
+            if (live->focus >= PHONE_ROW)
                 live->focus = 0;
 
             if (live->page == PAGE_CONFIRM) {
                 live->page = PAGE_TELEPHONY;
                 live->focus = 0;
                 live->pressed = -1;
-            } else if (live->pressed >= (int)G_N_ELEMENTS(dock)) {
+            } else if (live->pressed >= PHONE_ROW) {
                 live->pressed = -1;
             }
         }
@@ -725,10 +775,19 @@ shell_render(Shell *shell, cairo_surface_t *surface)
                        previous.generation != live->call.generation;
     gboolean incoming = target == PAGE_RING && (changed || call_page(&previous) != PAGE_RING);
 
+    if (live->page == PAGE_HOME && (changed || call_page(&previous) != target)) {
+        live->pressed = -1;
+        if (live->focus >= FIRST_ROW)
+            live->focus = 0;
+    }
+
     if (incoming || (live->page >= PAGE_TELEPHONY && live->page <= PAGE_RING &&
                      (live->page != target || changed))) {
         live->tracking = FALSE;
         live->list_open = FALSE;
+        if (target == PAGE_LINE && live->page != PAGE_LINE)
+            target = PAGE_HOME;
+
         live->page = target;
         live->pressed = -1;
         live->focus = 0;

@@ -73,6 +73,8 @@ typedef enum {
     ACTION_WEATHER,
     ACTION_NOTIFICATIONS,
     ACTION_TELEPHONY,
+    ACTION_CONTACTS,
+    ACTION_RECENTS,
     ACTION_CANCEL,
     ACTION_DIAL,
     ACTION_ANSWER,
@@ -110,6 +112,7 @@ typedef struct {
     CallInfo call;
     CallRequest request;
     ContactPage contacts;
+    gboolean recents;
     int scroll;
     int drag_y;
     int drag_scroll;
@@ -200,6 +203,7 @@ struct shell {
 #define ROW_HEIGHT 94
 #define LIST_HEIGHT (5 * ROW_HEIGHT)
 #define FIRST_ROW 7
+#define PHONE_ROW (FIRST_ROW + 2)
 
 #define DASHBOARD_HEIGHT 634
 #define SIDEBAR_WIDTH 420
@@ -208,21 +212,21 @@ struct shell {
 /**
  * Look up a dock or page button.
  *
- * @param page Active page
+ * @param state Shell snapshot
  * @param index Button index
  * @return Button definition or NULL
  */
 const shell_button *
-get_button(shell_page page, int index);
+get_button(const shell_state *state, int index);
 
 /**
  * Count the dock and page buttons.
  *
- * @param page Active page
+ * @param state Shell snapshot
  * @return Number of buttons
  */
 int
-button_count(shell_page page);
+button_count(const shell_state *state);
 
 /**
  * Check whether the current call permits a button action.

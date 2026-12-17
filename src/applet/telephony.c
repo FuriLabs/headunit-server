@@ -12,6 +12,14 @@
 #define DAEMON "io.furios.Telephony.Daemon"
 #define OBJECT_PATH "/io/furios/Telephony/Daemon"
 
+#define HISTORY_LIMIT 100
+
+typedef struct {
+    char number[41];
+    char name[160];
+    CallDetails details;
+} RecentCall;
+
 struct telephony {
     GDBusConnection *bus;
     GCancellable *cancel;
@@ -21,6 +29,12 @@ struct telephony {
     char *owner;
     CallInfo current;
     GArray *contacts;
+    GHashTable *by_number;
+    GArray *history;
+    gboolean history_dirty;
+    gboolean loading_history;
+    gint64 retry_history;
+    guint history_revision;
     gboolean loading_contacts;
     gboolean contacts_dirty;
     gboolean contacts_failed;
@@ -83,7 +97,15 @@ parse_state(GVariant *reply)
         best = rank;
         info.serial = 0;
         g_variant_lookup(entry, "serial", "i", &info.serial);
-        g_variant_lookup(entry, "number", "&s", &number);
+        gboolean anonymous = FALSE;
+        const char *direction = "";
+        g_variant_lookup(entry, "anonymous", "b", &anonymous);
+        g_variant_lookup(entry, "direction", "&s", &direction);
+        if (anonymous && strcmp(direction, "outgoing"))
+            number = "Private caller";
+        else
+            g_variant_lookup(entry, "number", "&s", &number);
+
         g_strlcpy(info.path, path, sizeof info.path);
         copy_text(info.state, sizeof info.state, status);
         copy_text(info.number, sizeof info.number, *number ? number : "Unknown caller");
@@ -125,8 +147,8 @@ string_value(JsonNode *node)
            json_node_get_string(node) : NULL;
 }
 
-static GArray *
-parse_contacts(GVariant *reply)
+static JsonArray *
+parse_list(GVariant *reply)
 {
     const char *data;
     g_variant_get(reply, "(&s)", &data);
@@ -138,8 +160,17 @@ parse_contacts(GVariant *reply)
     if (!root || !JSON_NODE_HOLDS_ARRAY(root))
         return NULL;
 
+    return json_array_ref(json_node_get_array(root));
+}
+
+static GArray *
+parse_contacts(GVariant *reply)
+{
+    g_autoptr(JsonArray) people = parse_list(reply);
+    if (!people)
+        return NULL;
+
     GArray *contacts = g_array_new(FALSE, FALSE, sizeof(Contact));
-    JsonArray *people = json_node_get_array(root);
     for (guint i = 0; i < json_array_get_length(people); i++) {
         JsonNode *node = json_array_get_element(people, i);
         if (!JSON_NODE_HOLDS_OBJECT(node))
@@ -170,6 +201,97 @@ parse_contacts(GVariant *reply)
     return contacts;
 }
 
+static const char *
+number_key(const char *number)
+{
+    if (g_str_has_prefix(number, "00") && strlen(number) > 8)
+        return number + 2;
+
+    return *number == '+' ? number + 1 : number;
+}
+
+static void
+index_contacts(Telephony *t)
+{
+    for (guint i = 0; t->contacts && i < t->contacts->len; i++) {
+        Contact *contact = &g_array_index(t->contacts, Contact, i);
+        contact->revision = t->revision;
+        contact->index = i;
+        const char *key = number_key(contact->number);
+        if (!g_hash_table_contains(t->by_number, key))
+            g_hash_table_insert(t->by_number, (gpointer)key, contact);
+    }
+}
+
+static const Contact *
+resolve_contact(Telephony *t, const char *number)
+{
+    if (t->contacts_dirty || t->loading_contacts)
+        return NULL;
+
+    const char *key = number_key(number);
+    const Contact *saved = g_hash_table_lookup(t->by_number, key);
+    if (saved)
+        return saved;
+
+    if (*key == '1' && strlen(key) == 11 && key[1] >= '2' && key[4] >= '2') {
+        saved = g_hash_table_lookup(t->by_number, key + 1);
+        if (saved && !strcmp(saved->number, key + 1))
+            return saved;
+    }
+
+    return NULL;
+}
+
+static GArray *
+parse_history(GVariant *reply)
+{
+    g_autoptr(JsonArray) calls = parse_list(reply);
+    if (!calls)
+        return NULL;
+
+    g_autoptr(GTimeZone) zone = g_time_zone_new_local();
+    GArray *history = g_array_new(FALSE, FALSE, sizeof(RecentCall));
+    for (guint i = 0; i < json_array_get_length(calls) && history->len < HISTORY_LIMIT; i++) {
+        JsonNode *node = json_array_get_element(calls, i);
+        if (!JSON_NODE_HOLDS_OBJECT(node))
+            continue;
+
+        JsonObject *entry = json_node_get_object(node);
+        const char *number = string_value(json_object_get_member(entry, "number"));
+        const char *name = string_value(json_object_get_member(entry, "name"));
+        const char *direction = string_value(json_object_get_member(entry, "direction"));
+        const char *stamp = string_value(json_object_get_member(entry, "timestamp"));
+        JsonNode *anonymous = json_object_get_member(entry, "anonymous");
+        gboolean private = anonymous && json_node_get_value_type(anonymous) == G_TYPE_BOOLEAN &&
+                           json_node_get_boolean(anonymous);
+        RecentCall call = { 0 };
+        char digits[41];
+        if (private && g_strcmp0(direction, "outgoing") && g_strcmp0(direction, "cancelled")) {
+            name = "Private caller";
+        } else {
+            if (number && contact_number(number, digits, sizeof digits))
+                copy_text(call.number, sizeof call.number, digits);
+            if (!name || !*name || !strcmp(name, "Unknown") || contact_number(name, digits, sizeof digits))
+                name = "Unknown caller";
+        }
+
+        copy_text(call.name, sizeof call.name, name);
+        copy_text(call.details.direction, sizeof call.details.direction, direction ? direction : "");
+        g_autoptr(GDateTime) time = stamp ? g_date_time_new_from_iso8601(stamp, zone) : NULL;
+        if (time) {
+            g_autoptr(GDateTime) local = g_date_time_to_local(time);
+            g_autofree char *date = g_date_time_format(local, "%b %-d, %Y");
+            copy_text(call.details.date, sizeof call.details.date, date);
+            call.details.minute = g_date_time_get_hour(local) * 60 + g_date_time_get_minute(local);
+        }
+
+        g_array_append_val(history, call);
+    }
+
+    return history;
+}
+
 static void
 completed(GObject *source, GAsyncResult *result, gpointer data)
 {
@@ -183,11 +305,19 @@ completed(GObject *source, GAsyncResult *result, gpointer data)
     if (op->generation == t->generation) {
         if (op->request == CALL_CONTACTS) {
             t->loading_contacts = FALSE;
+            g_hash_table_remove_all(t->by_number);
             g_clear_pointer(&t->contacts, g_array_unref);
             t->contacts = reply ? parse_contacts(reply) : NULL;
             t->contacts_failed = !t->contacts;
             t->retry_contacts = now + 10 * G_TIME_SPAN_SECOND;
             t->revision++;
+            index_contacts(t);
+        } else if (op->request == CALL_HISTORY) {
+            t->loading_history = FALSE;
+            g_clear_pointer(&t->history, g_array_unref);
+            t->history = reply ? parse_history(reply) : NULL;
+            t->retry_history = now + 10 * G_TIME_SPAN_SECOND;
+            t->history_revision++;
         } else if (op->request == CALL_NONE) {
             t->reading = FALSE;
             if (!t->dirty) {
@@ -254,6 +384,8 @@ changed(GDBusConnection *bus, const char *sender, const char *path, const char *
 
     if (!strcmp(signal, "ContactsChanged"))
         t->contacts_dirty = TRUE;
+    if (!strcmp(signal, "HistoryChanged") || !strcmp(signal, "CallRemoved"))
+        t->history_dirty = TRUE;
     if (!strcmp(signal, "IncomingCall") || !strcmp(signal, "CallChanged") ||
         !strcmp(signal, "CallRemoved") || !strcmp(signal, "CapabilityChanged") ||
         !strcmp(signal, "ModemStateChanged"))
@@ -263,6 +395,10 @@ changed(GDBusConnection *bus, const char *sender, const char *path, const char *
 static void
 owner_changed(Telephony *t, const char *owner)
 {
+    g_hash_table_remove_all(t->by_number);
+    g_clear_pointer(&t->history, g_array_unref);
+    t->history_dirty = TRUE;
+    t->loading_history = FALSE;
     g_clear_pointer(&t->contacts, g_array_unref);
     t->revision++;
     t->contacts_dirty = TRUE;
@@ -275,7 +411,7 @@ owner_changed(Telephony *t, const char *owner)
     t->dirty = owner != NULL;
     t->error_until = 0;
     t->current = (CallInfo){ .generation = t->generation };
-    g_strlcpy(t->current.error, owner ? "Connecting…" : "Telephony unavailable",
+    g_strlcpy(t->current.error, owner ? "Connecting..." : "Telephony unavailable",
               sizeof t->current.error);
 }
 
@@ -299,6 +435,7 @@ Telephony *
 telephony_new(void)
 {
     Telephony *t = g_atomic_rc_box_new0(Telephony);
+    t->by_number = g_hash_table_new(g_str_hash, g_str_equal);
     t->cancel = g_cancellable_new();
     t->bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
     owner_changed(t, NULL);
@@ -365,6 +502,24 @@ dispatch(Telephony *t, CallRequest request, const Contact *contact, const CallIn
     t->error_until = 0;
 }
 
+static void
+load_contacts(Telephony *t)
+{
+    if (!t->owner || t->loading_contacts)
+        return;
+
+    if (!t->contacts_dirty && (!t->contacts_failed || g_get_monotonic_time() < t->retry_contacts))
+        return;
+
+    t->contacts_dirty = FALSE;
+    t->loading_contacts = TRUE;
+    send_request(t,
+                 CALL_CONTACTS,
+                 "GetContacts",
+                 g_variant_new("(s)", ""),
+                 G_VARIANT_TYPE("(s)"));
+}
+
 void
 telephony_update(Telephony *telephony, CallRequest request, const Contact *contact, CallInfo *info)
 {
@@ -382,13 +537,59 @@ telephony_update(Telephony *telephony, CallRequest request, const Contact *conta
     }
 
     *info = telephony->current;
+    if (*info->path) {
+        load_contacts(telephony);
+        char number[41];
+        if (contact_number(info->number, number, sizeof number)) {
+            const Contact *saved = resolve_contact(telephony, number);
+            if (saved)
+                copy_text(info->name, sizeof info->name, saved->name);
+        }
+    }
+
     info->busy = telephony->pending || telephony->confirming;
     if (now < telephony->error_until)
         g_strlcpy(info->error, telephony->error, sizeof info->error);
 }
 
+static void
+recent_calls(Telephony *t, ContactPage *page, guint offset)
+{
+    page->revision += t->history_revision;
+    if (!t->loading_history && (t->history_dirty ||
+        (!t->history && g_get_monotonic_time() >= t->retry_history))) {
+        t->history_dirty = FALSE;
+        t->loading_history = TRUE;
+        send_request(t,
+                     CALL_HISTORY,
+                     "GetCallHistory",
+                     g_variant_new("(i)", HISTORY_LIMIT),
+                     G_VARIANT_TYPE("(s)"));
+    }
+
+    if (!t->history || !t->history->len) {
+        copy_text(page->status, sizeof page->status,
+                  t->loading_history ? "Loading recent calls..." :
+                  t->history ? "No recent calls" : "Could not load recent calls");
+        return;
+    }
+
+    page->total = t->history->len;
+    page->offset = offset < page->total ? offset : 0;
+    for (guint i = 0; i < CONTACT_PAGE_SIZE && page->offset + i < page->total; i++) {
+        const RecentCall *call = &g_array_index(t->history, RecentCall, page->offset + i);
+        const Contact *saved = resolve_contact(t, call->number);
+        if (saved)
+            page->rows[i] = *saved;
+        else
+            copy_text(page->rows[i].name, sizeof page->rows[i].name, call->name);
+
+        page->details[i] = call->details;
+    }
+}
+
 void
-telephony_contacts(Telephony *telephony, ContactPage *page)
+telephony_contacts(Telephony *telephony, gboolean recents, ContactPage *page)
 {
     guint offset = page->offset;
     *page = (ContactPage){ .revision = telephony->revision };
@@ -397,24 +598,20 @@ telephony_contacts(Telephony *telephony, ContactPage *page)
         return;
     }
 
-    if (!telephony->loading_contacts && (telephony->contacts_dirty || telephony->contacts_failed)) {
-        if (!telephony->contacts_dirty && g_get_monotonic_time() < telephony->retry_contacts) {
-            copy_text(page->status, sizeof page->status, "Could not load contacts");
-            return;
-        }
+    load_contacts(telephony);
+    if (recents) {
+        recent_calls(telephony, page, offset);
+        return;
+    }
 
-        telephony->contacts_dirty = FALSE;
-        telephony->loading_contacts = TRUE;
-        send_request(telephony,
-                     CALL_CONTACTS,
-                     "GetContacts",
-                     g_variant_new("(s)", ""),
-                     G_VARIANT_TYPE("(s)"));
+    if (telephony->contacts_failed && !telephony->loading_contacts) {
+        copy_text(page->status, sizeof page->status, "Could not load contacts");
+        return;
     }
 
     if (telephony->loading_contacts || !telephony->contacts || !telephony->contacts->len) {
         copy_text(page->status, sizeof page->status,
-                  telephony->loading_contacts ? "Loading contacts…" : "No phone numbers");
+                  telephony->loading_contacts ? "Loading contacts..." : "No phone numbers");
         return;
     }
 
@@ -424,16 +621,13 @@ telephony_contacts(Telephony *telephony, ContactPage *page)
 
     memcpy(page->rows, &g_array_index(telephony->contacts, Contact, page->offset),
            count * sizeof(Contact));
-
-    for (guint i = 0; i < count; i++) {
-        page->rows[i].revision = telephony->revision;
-        page->rows[i].index = page->offset + i;
-    }
 }
 
 void
 telephony_free(Telephony *telephony)
 {
+    g_clear_pointer(&telephony->by_number, g_hash_table_unref);
+    g_clear_pointer(&telephony->history, g_array_unref);
     g_clear_pointer(&telephony->contacts, g_array_unref);
     telephony->generation++;
     g_cancellable_cancel(telephony->cancel);

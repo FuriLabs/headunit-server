@@ -150,7 +150,7 @@ animate_banner(cairo_t *cr, const shell_state *state, const NotificationItem *it
 static void
 animated_button(cairo_t *cr, const shell_state *state, const Motion *motion, int index, gint64 now)
 {
-    const shell_button *b = get_button(state->page, index);
+    const shell_button *b = get_button(state, index);
     cairo_save(cr);
     if (index > 0 && index <= (int)G_N_ELEMENTS(state->recent) &&
         motion->previous[index - 1] != state->recent[index - 1]) {
@@ -222,7 +222,7 @@ render_background(Shell *shell, shell_state *state, gint64 now, double sx, doubl
         double shift = SIDEBAR_WIDTH * (state->page == PAGE_HOME ? remaining : t);
         state->page = PAGE_HOME;
         render_page(cr, state, motion, rows, shift);
-        for (int i = FIRST_ROW; i < button_count(PAGE_HOME); i++)
+        for (int i = FIRST_ROW; i < button_count(state); i++)
             animated_button(cr, state, motion, i, now);
 
         state->page = motion->page;
@@ -237,10 +237,10 @@ render_background(Shell *shell, shell_state *state, gint64 now, double sx, doubl
 
         render_page(cr, state, motion, rows, 0);
 
-        for (int i = FIRST_ROW; i < button_count(state->page); i++) {
+        for (int i = FIRST_ROW; i < button_count(state); i++) {
             cairo_save(cr);
             if (state->page == PAGE_DRAWER && t < 1) {
-                const shell_button *b = get_button(state->page, i);
+                const shell_button *b = get_button(state, i);
                 double delay = (i - FIRST_ROW) * 5500;
                 double p = progress(now, motion->page_start + (gint64)delay, 220);
                 scale_at(cr, b->x + b->w / 2, b->y + b->h / 2, 0.8 + 0.2 * p);
@@ -299,7 +299,7 @@ animation_render(Shell *shell, shell_state *state, cairo_surface_t *surface)
     cairo_clip_extents(cr, &left, &top, &right, &bottom);
     if (bottom > 636) {
         for (int i = 0; i < FIRST_ROW; i++) {
-            const shell_button *button = get_button(state->page, i);
+            const shell_button *button = get_button(state, i);
             if (button->x - 6 < right && button->x + button->w + 6 > left)
                 animated_button(cr, state, motion, i, now);
         }

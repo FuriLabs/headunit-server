@@ -15,6 +15,7 @@ typedef enum {
     CALL_DIAL,
     CALL_ANSWER,
     CALL_CONTACTS,
+    CALL_HISTORY,
     CALL_HANGUP
 } CallRequest;
 
@@ -23,6 +24,7 @@ typedef struct {
     gint32 serial;
     char path[256];
     char number[128];
+    char name[160];
     char state[32];
     char error[96];
     gboolean can_dial;
@@ -39,7 +41,14 @@ typedef struct {
 } Contact;
 
 typedef struct {
+    char direction[16];
+    char date[48];
+    int minute;
+} CallDetails;
+
+typedef struct {
     Contact rows[CONTACT_PAGE_SIZE];
+    CallDetails details[CONTACT_PAGE_SIZE];
     guint offset;
     guint total;
     guint revision;
@@ -47,13 +56,14 @@ typedef struct {
 } ContactPage;
 
 /**
- * Load a page of phone numbers from the Telephony daemon.
+ * Load a page of contacts or recent calls from the Telephony daemon.
  *
  * @param telephony Telephony client
+ * @param recents Show call history instead of the address book
  * @param[in,out] page Requested offset and current contact rows
  */
 void
-telephony_contacts(Telephony *telephony, ContactPage *page);
+telephony_contacts(Telephony *telephony, gboolean recents, ContactPage *page);
 
 /**
  * Connect to the Telephony daemon on the session bus.

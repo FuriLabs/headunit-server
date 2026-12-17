@@ -378,7 +378,7 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
         return;
     }
 
-    const shell_button *b = get_button(state->page, index);
+    const shell_button *b = get_button(state, index);
     shell_button shifted;
     if (state->page == PAGE_HOME && state->list_hidden && index >= FIRST_ROW) {
         shifted = *b;
@@ -413,7 +413,9 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
                    (action == ACTION_NOTIFICATIONS && (state->page == PAGE_HOME ? !state->list_hidden : state->list_open));
 
     gboolean control = b->action >= ACTION_PREVIOUS && b->action <= ACTION_NEXT;
-    gboolean primary = selected || b->action == ACTION_PLAY;
+    gboolean primary = selected || b->action == ACTION_PLAY ||
+                       (action == ACTION_CONTACTS && !state->recents) ||
+                       (action == ACTION_RECENTS && state->recents);
     int radius = tile ? 54 : action == ACTION_LAUNCHER ? 20 : b->h / 2;
     if (tile) {
         static const unsigned colors[] = {
