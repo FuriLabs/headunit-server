@@ -157,7 +157,7 @@ draw_notification_list(cairo_t *cr, const shell_state *state, const Motion *moti
 
         const char *app = *item->app ? item->app : "Notification";
         g_autofree char *heading = state->hidden || !*item->title ? g_strdup(app) :
-                                   g_strdup_printf("%s  ·  %s", app, item->title);
+                                   g_strdup_printf("%s  -  %s", app, item->title);
         cairo_save(cr);
         cairo_rectangle(cr, 888, y, 304, 56);
         cairo_clip(cr);

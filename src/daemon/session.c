@@ -11,6 +11,7 @@
 
 struct session {
     Shell *shell;
+    ShellTouches touches;
     HeadunitContext *context;
     GThread *worker;
     GCancellable *cancellable;
@@ -87,7 +88,7 @@ on_touch(void *userdata, const headunit_touch_event *event)
 
     int x = event->x * SHELL_WIDTH / config.width;
     int y = event->y * SHELL_HEIGHT / config.height;
-    shell_touch(session->shell, event->action, x, y);
+    shell_finger(session->shell, &session->touches, event->action, event->pointer_id, x, y);
 }
 
 static void

@@ -836,3 +836,40 @@ shell_render(Shell *shell, cairo_surface_t *surface)
     animation_render(shell, &state, surface);
     return shell->damage.output;
 }
+
+void
+shell_finger(Shell *shell, ShellTouches *touches, headunit_touch_action action,
+             int64_t id, int x, int y)
+{
+    unsigned i = 0;
+    while (i < touches->count && touches->id[i] != id)
+        i++;
+
+    if (action == HEADUNIT_TOUCH_DOWN) {
+        if (i < touches->count || i >= 2)
+            return;
+
+        touches->id[i] = id;
+        touches->count++;
+        if (i == 1)
+            touches->pinching = TRUE;
+    } else if (i == touches->count) {
+        return;
+    }
+
+    touches->x[i] = x;
+    touches->y[i] = y;
+    if (!touches->pinching)
+        shell_touch(shell, action, x, y);
+
+    if (action == HEADUNIT_TOUCH_UP) {
+        unsigned last = --touches->count;
+        touches->id[i] = touches->id[last];
+        touches->x[i] = touches->x[last];
+        touches->y[i] = touches->y[last];
+        if (!last && touches->pinching) {
+            shell_touch(shell, HEADUNIT_TOUCH_UP, -1, -1);
+            touches->pinching = FALSE;
+        }
+    }
+}

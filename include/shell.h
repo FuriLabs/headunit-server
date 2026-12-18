@@ -14,6 +14,13 @@
 
 typedef struct shell Shell;
 
+typedef struct {
+    int64_t id[2];
+    int x[2], y[2];
+    unsigned count;
+    int pinching;
+} ShellTouches;
+
 /**
  * Allocate the shared shell state.
  *
@@ -86,5 +93,19 @@ shell_scroll(Shell *shell, int rows);
  */
 void
 shell_key(Shell *shell, uint32_t keycode, int down);
+
+/**
+ * Dispatch finger events.
+ *
+ * @param shell Active shell
+ * @param touches Per-input contact state
+ * @param action Touch phase
+ * @param id Stable finger identifier
+ * @param x Horizontal shell coordinate
+ * @param y Vertical shell coordinate
+ */
+void
+shell_finger(Shell *shell, ShellTouches *touches, headunit_touch_action action,
+             int64_t id, int x, int y);
 
 #endif
