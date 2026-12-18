@@ -149,6 +149,7 @@ encoder_free(Encoder *encoder)
             (*encoder->codec)->Uninitialize(encoder->codec);
         WelsDestroySVCEncoder(encoder->codec);
     }
+
     g_byte_array_unref(encoder->access_unit);
     g_free(encoder->yuv);
     g_free(encoder);
@@ -170,8 +171,10 @@ append_layers(GByteArray *buffer, const SFrameBSInfo *info)
                 return FALSE;
             total += bytes;
         }
+
         if (total > G_MAXUINT - buffer->len || (total && !layer->pBsBuf))
             return FALSE;
+
         if (total)
             g_byte_array_append(buffer, layer->pBsBuf, (guint)total);
     }
@@ -220,6 +223,7 @@ encoder_encode(Encoder *encoder, cairo_surface_t *surface, const cairo_region_t 
                    encoder->yuv + w * h * 5 / 4 },
         .uiTimeStamp = (g_get_monotonic_time() - encoder->start_us) / 1000
     };
+
     SFrameBSInfo info = { 0 };
 
     if ((*codec)->EncodeFrame(codec, &picture, &info) != cmResultSuccess)

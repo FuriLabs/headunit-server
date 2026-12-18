@@ -94,6 +94,7 @@ preview_free(Preview *preview)
         SDL_DestroyRenderer(preview->renderer);
     if (preview->window)
         SDL_DestroyWindow(preview->window);
+
     SDL_Quit();
     g_free(preview);
 }

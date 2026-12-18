@@ -93,7 +93,6 @@ check_modes(UsbConnection *connection, GError **error)
     }
 
     g_auto(GStrv) modes = g_variant_dup_strv(value, NULL);
-
     if (!g_strv_contains((const gchar * const *) modes, USB_ACCESSORY_MODE)) {
         g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
                             "USBConfig does not support accessory mode");
@@ -242,7 +241,7 @@ usb_connection_prepare(HeadunitContext *ctx,
         goto fail;
     }
 
-    g_message("USB accessory attached; waiting for Android Auto negotiation");
+    g_message("USB accessory attached, waiting for Android Auto negotiation");
     return connection;
 
 fail:

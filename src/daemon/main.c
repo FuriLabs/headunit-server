@@ -113,12 +113,14 @@ run(Shell *shell,
         if (!surface || !same_video(&config, &current)) {
             if (surface)
                 cairo_surface_destroy(surface);
+
             surface = cairo_image_surface_create(CAIRO_FORMAT_RGB24, config.width, config.height);
             if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
                 g_warning("could not allocate framebuffer: %s", cairo_status_to_string(cairo_surface_status(surface)));
                 result = EXIT_FAILURE;
                 break;
             }
+
             encoder_free(encoder);
             encoder = NULL;
             current = config;
@@ -130,6 +132,7 @@ run(Shell *shell,
                 result = EXIT_FAILURE;
                 break;
             }
+
             force_idr = TRUE;
         }
 
@@ -182,6 +185,7 @@ run(Shell *shell,
     encoder_free(encoder);
     if (surface)
         cairo_surface_destroy(surface);
+
     return result;
 }
 

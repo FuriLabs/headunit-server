@@ -22,12 +22,19 @@ struct location {
 static void
 location_changed(GClueSimple *client, GParamSpec *pspec, gpointer data)
 {
-    Location *state = data;
-    GClueLocation *fix = gclue_simple_get_location(client);
     (void)pspec;
 
-    state->info = (LocationInfo){ .status = LOCATION_WAITING, .speed = -1, .heading = -1,
-                                  .speed_mps = -1, .bearing = -1 };
+    Location *state = data;
+    GClueLocation *fix = gclue_simple_get_location(client);
+
+    state->info = (LocationInfo) {
+        .status = LOCATION_WAITING,
+        .speed = -1,
+        .heading = -1,
+        .speed_mps = -1,
+        .bearing = -1
+    };
+
     if (!fix)
         return;
 
@@ -63,11 +70,11 @@ location_changed(GClueSimple *client, GParamSpec *pspec, gpointer data)
 static void
 geoclue_ready(GObject *source, GAsyncResult *result, gpointer data)
 {
+    (void)source;
+
     Location *state = data;
     g_autoptr(GError) error = NULL;
     g_autoptr(GClueSimple) client = gclue_simple_new_finish(result, &error);
-    (void)source;
-
     if (state->cancel && client) {
         state->client = g_steal_pointer(&client);
         g_signal_connect(state->client, "notify::location", G_CALLBACK(location_changed), state);
@@ -84,8 +91,13 @@ Location *
 location_new(LocationAccuracy accuracy, LocationCallback callback, gpointer data)
 {
     Location *state = g_atomic_rc_box_new0(Location);
-    state->info = (LocationInfo){ .status = LOCATION_WAITING, .speed = -1, .heading = -1,
-                                  .speed_mps = -1, .bearing = -1 };
+    state->info = (LocationInfo) {
+        .status = LOCATION_WAITING,
+        .speed = -1,
+        .heading = -1,
+        .speed_mps = -1,
+        .bearing = -1
+    };
     state->callback = callback;
     state->data = data;
     state->cancel = g_cancellable_new();
@@ -101,8 +113,13 @@ LocationInfo
 location_read(Location *state)
 {
     if (state->info.status == LOCATION_READY && g_get_monotonic_time() >= state->expires)
-        return (LocationInfo){ .status = LOCATION_STALE, .speed = -1, .heading = -1,
-                               .speed_mps = -1, .bearing = -1 };
+        return (LocationInfo) {
+            .status = LOCATION_STALE,
+            .speed = -1,
+            .heading = -1,
+            .speed_mps = -1,
+            .bearing = -1
+        };
 
     return state->info;
 }

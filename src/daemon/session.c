@@ -131,6 +131,7 @@ static gpointer
 run_session(gpointer userdata)
 {
     Session *session = userdata;
+
     int rc = connect_transport(session);
     if (rc == HEADUNIT_OK && !g_cancellable_is_cancelled(session->cancellable))
         rc = headunit_run(session->context);
@@ -155,6 +156,7 @@ session_new(Shell *shell, const session_options *options)
     session->cancellable = g_cancellable_new();
     session->shell = shell;
     session->options = *options;
+
     headunit_options config = {
         .role = HEADUNIT_ROLE_PHONE,
         .cert_path = options->cert,
@@ -164,6 +166,7 @@ session_new(Shell *shell, const session_options *options)
         .name = "Headunit Server",
         .enable_audio = 0
     };
+
     headunit_callbacks callbacks = {
         .userdata = session,
         .state = on_state,
