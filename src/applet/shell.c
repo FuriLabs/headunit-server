@@ -472,7 +472,7 @@ shell_free(Shell *shell)
     settings_free(&shell->state);
     notifications_free(shell->state.notifications);
     telephony_free(shell->state.telephony);
-    motion_sensor_free(shell->state.sensor);
+    location_free(shell->state.location);
     battery_free(shell->state.battery);
     calendar_free(shell->state.calendar);
     weather_free(shell->state.weather);
@@ -485,7 +485,7 @@ void
 shell_suspend(Shell *shell)
 {
     g_mutex_lock(&shell->lock);
-    g_clear_pointer(&shell->state.sensor, motion_sensor_free);
+    g_clear_pointer(&shell->state.location, location_free);
     g_mutex_unlock(&shell->lock);
 }
 
@@ -816,12 +816,13 @@ shell_render(Shell *shell, cairo_surface_t *surface)
     }
 
     if (live->page == PAGE_MOTION) {
-        if (!live->sensor)
-            live->sensor = motion_sensor_new();
+        if (!live->location)
+            live->location = location_new(LOCATION_EXACT, NULL, NULL);
 
-        live->readings = motion_sensor_read(live->sensor);
+        live->readings = location_read(live->location);
     } else {
-        g_clear_pointer(&live->sensor, motion_sensor_free);
+        g_clear_pointer(&live->location, location_free);
+        live->readings = (LocationInfo){0};
     }
 
     settings_update(live);

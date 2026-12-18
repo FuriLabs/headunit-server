@@ -6,106 +6,7 @@
 #include "motion.h"
 #include "widgets.h"
 
-#include <geoclue.h>
 #include <math.h>
-
-#define DESKTOP_ID "io.furios.HeadunitServer"
-#define FIX_TIMEOUT (10 * G_TIME_SPAN_SECOND)
-
-struct motion_sensor {
-    GClueSimple *client;
-    GCancellable *cancel;
-    MotionInfo info;
-    gint64 expires;
-};
-
-static void
-location_changed(GClueSimple *client, GParamSpec *pspec, gpointer data)
-{
-    MotionSensor *sensor = data;
-    GClueLocation *location = gclue_simple_get_location(client);
-    (void)pspec;
-
-    sensor->info = (MotionInfo){ MOTION_WAITING, -1, -1 };
-    if (!location)
-        return;
-
-    gint64 age = 0;
-    GVariant *stamp = gclue_location_get_timestamp(location);
-    if (stamp && g_variant_is_of_type(stamp, G_VARIANT_TYPE("(tt)"))) {
-        guint64 seconds, usec;
-        g_variant_get(stamp, "(tt)", &seconds, &usec);
-        if (seconds && seconds < G_MAXINT64 / G_TIME_SPAN_SECOND && usec < G_TIME_SPAN_SECOND)
-            age = g_get_real_time() - (gint64)seconds * G_TIME_SPAN_SECOND - (gint64)usec;
-    }
-
-    sensor->expires = g_get_monotonic_time() + FIX_TIMEOUT - CLAMP(age, 0, FIX_TIMEOUT);
-    double speed = gclue_location_get_speed(location);
-    double heading = gclue_location_get_heading(location);
-    sensor->info.status = MOTION_READY;
-    if (speed >= 0 && speed < G_MAXINT / 3.6)
-        sensor->info.speed = (int)(speed * 3.6 + 0.5);
-    if (heading >= 0 && heading <= 360)
-        sensor->info.heading = (int)(heading + 0.5) % 360;
-}
-
-static void
-geoclue_ready(GObject *source, GAsyncResult *result, gpointer data)
-{
-    MotionSensor *sensor = data;
-    g_autoptr(GError) error = NULL;
-    g_autoptr(GClueSimple) client = gclue_simple_new_finish(result, &error);
-    (void)source;
-
-    if (sensor->cancel && client) {
-        sensor->client = g_steal_pointer(&client);
-        g_signal_connect(sensor->client, "notify::location", G_CALLBACK(location_changed), sensor);
-        location_changed(sensor->client, NULL, sensor);
-    } else if (sensor->cancel) {
-        sensor->info.status = MOTION_UNAVAILABLE;
-        g_debug("Motion location unavailable: %s", error->message);
-    }
-
-    g_atomic_rc_box_release(sensor);
-}
-
-MotionSensor *
-motion_sensor_new(void)
-{
-    MotionSensor *sensor = g_atomic_rc_box_new0(MotionSensor);
-    sensor->info = (MotionInfo){ MOTION_WAITING, -1, -1 };
-    sensor->cancel = g_cancellable_new();
-    gclue_simple_new(DESKTOP_ID,
-                     GCLUE_ACCURACY_LEVEL_EXACT,
-                     sensor->cancel,
-                     geoclue_ready,
-                     g_atomic_rc_box_acquire(sensor));
-    return sensor;
-}
-
-MotionInfo
-motion_sensor_read(MotionSensor *sensor)
-{
-    if (sensor->info.status == MOTION_READY && g_get_monotonic_time() >= sensor->expires)
-        return (MotionInfo){ MOTION_STALE, -1, -1 };
-
-    return sensor->info;
-}
-
-void
-motion_sensor_free(MotionSensor *sensor)
-{
-    if (!sensor)
-        return;
-
-    g_cancellable_cancel(sensor->cancel);
-    g_clear_object(&sensor->cancel);
-    if (sensor->client)
-        g_signal_handlers_disconnect_by_data(sensor->client, sensor);
-
-    g_clear_object(&sensor->client);
-    g_atomic_rc_box_release(sensor);
-}
 
 static void
 tick(cairo_t *cr, double angle, int length, int width, unsigned color)
@@ -211,18 +112,18 @@ draw_speed(cairo_t *cr, int speed, unsigned fg, unsigned dim, unsigned accent, u
 }
 
 void
-draw_motion(cairo_t *cr, const MotionInfo *info, gboolean light, unsigned accent)
+draw_motion(cairo_t *cr, const LocationInfo *info, gboolean light, unsigned accent)
 {
     unsigned card = light ? LIGHT_CARD : COLOR_CARD;
     unsigned track = light ? LIGHT_BUTTON : COLOR_BUTTON;
     unsigned fg = light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned dim = light ? LIGHT_DIM : COLOR_DIM;
     const char *status = NULL;
-    if (info->status == MOTION_WAITING)
+    if (info->status == LOCATION_WAITING)
         status = "Waiting for location...";
-    else if (info->status == MOTION_UNAVAILABLE)
+    else if (info->status == LOCATION_UNAVAILABLE)
         status = "Location unavailable";
-    else if (info->status == MOTION_STALE)
+    else if (info->status == LOCATION_STALE)
         status = "Waiting for a new fix...";
 
     rounded_rect(cr, 16, 16, 1248, 608, 32, card);

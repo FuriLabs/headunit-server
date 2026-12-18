@@ -5,7 +5,7 @@
 
 #include "weather.h"
 
-#include <geoclue.h>
+#include "location.h"
 #include <libgweather/gweather.h>
 
 #define REFRESH_INTERVAL_SECONDS (15 * 60)
@@ -13,8 +13,7 @@
 #define CONTACT_INFO "contact@furilabs.com"
 
 struct weather {
-    GClueSimple *geoclue;
-    GCancellable *cancel;
+    Location *location;
     GWeatherLocation *city;
     GWeatherInfo *info;
     GSettings *settings;
@@ -205,13 +204,10 @@ saved_changed(GSettings *settings, const char *key, gpointer data)
 }
 
 static void
-location_changed(GClueSimple *simple, GParamSpec *pspec, gpointer data)
+location_changed(const LocationInfo *info, gpointer data)
 {
     Weather *weather = data;
-    GClueLocation *location = gclue_simple_get_location(simple);
-    (void)pspec;
-
-    if (!location)
+    if (info->status != LOCATION_READY)
         return;
 
     g_autoptr(GWeatherLocation) world = gweather_location_get_world();
@@ -219,31 +215,12 @@ location_changed(GClueSimple *simple, GParamSpec *pspec, gpointer data)
         return;
 
     g_autoptr(GWeatherLocation) city = gweather_location_find_nearest_city(world,
-                                                                           gclue_location_get_latitude(location),
-                                                                           gclue_location_get_longitude(location));
+                                                                           info->latitude,
+                                                                           info->longitude);
     if (city) {
         weather->located = TRUE;
         set_location(weather, city);
     }
-}
-
-static void
-geoclue_ready(GObject *source, GAsyncResult *result, gpointer data)
-{
-    Weather *weather = data;
-    g_autoptr(GError) error = NULL;
-    g_autoptr(GClueSimple) simple = gclue_simple_new_finish(result, &error);
-    (void)source;
-
-    if (weather->cancel && simple) {
-        weather->geoclue = g_steal_pointer(&simple);
-        g_signal_connect(weather->geoclue, "notify::location", G_CALLBACK(location_changed), weather);
-        location_changed(weather->geoclue, NULL, weather);
-    } else if (weather->cancel && error) {
-        g_debug("GeoClue unavailable: %s", error->message);
-    }
-
-    g_atomic_rc_box_release(weather);
 }
 
 static gboolean
@@ -258,7 +235,7 @@ refresh(gpointer data)
 Weather *
 weather_new(void)
 {
-    Weather *weather = g_atomic_rc_box_new0(Weather);
+    Weather *weather = g_new0(Weather, 1);
     weather->settings = settings_for("org.gnome.GWeather4", "temperature-unit");
     if (weather->settings)
         g_signal_connect(weather->settings, "changed::temperature-unit", G_CALLBACK(unit_changed), weather);
@@ -269,12 +246,7 @@ weather_new(void)
         saved_changed(weather->locations, NULL, weather);
     }
 
-    weather->cancel = g_cancellable_new();
-    gclue_simple_new(DESKTOP_ID,
-                     GCLUE_ACCURACY_LEVEL_CITY,
-                     weather->cancel,
-                     geoclue_ready,
-                     g_atomic_rc_box_acquire(weather));
+    weather->location = location_new(LOCATION_CITY, location_changed, weather);
     weather->timer = g_timeout_add_seconds(REFRESH_INTERVAL_SECONDS, refresh, weather);
     return weather;
 }
@@ -289,15 +261,9 @@ void
 weather_free(Weather *weather)
 {
     g_clear_handle_id(&weather->timer, g_source_remove);
-    g_cancellable_cancel(weather->cancel);
-    g_clear_object(&weather->cancel);
-
-    if (weather->geoclue)
-        g_signal_handlers_disconnect_by_data(weather->geoclue, weather);
-
-    g_clear_object(&weather->geoclue);
+    location_free(weather->location);
     g_clear_object(&weather->settings);
     g_clear_object(&weather->locations);
     clear_location(weather);
-    g_atomic_rc_box_release(weather);
+    g_free(weather);
 }

@@ -9,6 +9,7 @@
 #include "shell.h"
 #include "battery.h"
 #include "calendar.h"
+#include "location.h"
 #include "motion.h"
 #include "music.h"
 #include "telephony.h"
@@ -123,8 +124,8 @@ typedef struct {
     gboolean dragging;
     Contact selected;
     Battery *battery;
-    MotionSensor *sensor;
-    MotionInfo readings;
+    Location *location;
+    LocationInfo readings;
     Calendar *calendar;
     const CalendarMonth *month;
     GDate date;
