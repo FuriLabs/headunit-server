@@ -136,10 +136,10 @@ updated(GWeatherInfo *info, gpointer data)
 static void
 unit_changed(GSettings *settings, const char *key, gpointer data)
 {
-    Weather *weather = data;
     (void)settings;
     (void)key;
 
+    Weather *weather = data;
     if (weather->info && gweather_info_is_valid(weather->info))
         updated(weather->info, weather);
 }
@@ -183,8 +183,9 @@ set_location(Weather *weather, GWeatherLocation *city)
 static void
 saved_changed(GSettings *settings, const char *key, gpointer data)
 {
-    Weather *weather = data;
     (void)key;
+
+    Weather *weather = data;
     if (weather->located)
         return;
 

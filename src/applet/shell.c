@@ -185,6 +185,7 @@ call_enabled(const shell_state *state, const shell_button *button)
         return TRUE;
     if (call->busy || state->request != CALL_NONE)
         return FALSE;
+
     switch (button->action) {
     case ACTION_DIAL:
         return call->can_dial && *state->selected.number;
@@ -343,6 +344,7 @@ activate(shell_state *state, int index)
             state->list_hidden = !state->list_hidden;
         else
             state->list_open = !state->list_open;
+
         break;
     case ACTION_CALENDAR:
         state->page = PAGE_CALENDAR;

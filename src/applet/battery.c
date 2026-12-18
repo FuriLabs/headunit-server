@@ -53,10 +53,10 @@ properties_changed(GDBusProxy *proxy, GVariant *changed, const char * const *inv
 static void
 owner_changed(GObject *object, GParamSpec *spec, gpointer data)
 {
-    Battery *battery = data;
-    g_autofree char *owner = g_dbus_proxy_get_name_owner(G_DBUS_PROXY(object));
     (void)spec;
 
+    Battery *battery = data;
+    g_autofree char *owner = g_dbus_proxy_get_name_owner(G_DBUS_PROXY(object));
     if (owner)
         update_battery(battery);
     else
@@ -66,11 +66,12 @@ owner_changed(GObject *object, GParamSpec *spec, gpointer data)
 static void
 proxy_ready(GObject *source, GAsyncResult *result, gpointer data)
 {
-    Battery *battery = data;
-    g_autoptr(GError) error = NULL;
-    g_autoptr(GDBusProxy) proxy = g_dbus_proxy_new_for_bus_finish(result, &error);
     (void)source;
 
+    Battery *battery = data;
+    g_autoptr(GError) error = NULL;
+
+    g_autoptr(GDBusProxy) proxy = g_dbus_proxy_new_for_bus_finish(result, &error);
     if (battery->cancel && proxy) {
         battery->proxy = g_steal_pointer(&proxy);
         g_signal_connect(battery->proxy, "g-properties-changed", G_CALLBACK(properties_changed), battery);

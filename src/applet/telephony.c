@@ -373,11 +373,12 @@ static void
 changed(GDBusConnection *bus, const char *sender, const char *path, const char *iface,
         const char *signal, GVariant *args, gpointer data)
 {
-    Telephony *t = data;
     (void)bus;
     (void)path;
     (void)iface;
     (void)args;
+
+    Telephony *t = data;
 
     if (g_strcmp0(sender, t->owner))
         return;
@@ -410,7 +411,9 @@ owner_changed(Telephony *t, const char *owner)
     t->reading = t->pending = t->confirming = FALSE;
     t->dirty = owner != NULL;
     t->error_until = 0;
-    t->current = (CallInfo){ .generation = t->generation };
+    t->current = (CallInfo) {
+        .generation = t->generation
+    };
     g_strlcpy(t->current.error, owner ? "Connecting..." : "Telephony unavailable",
               sizeof t->current.error);
 }
@@ -592,7 +595,10 @@ void
 telephony_contacts(Telephony *telephony, gboolean recents, ContactPage *page)
 {
     guint offset = page->offset;
-    *page = (ContactPage){ .revision = telephony->revision };
+    *page = (ContactPage) {
+        .revision = telephony->revision
+    };
+
     if (!telephony->owner) {
         copy_text(page->status, sizeof page->status, "Telephony unavailable");
         return;

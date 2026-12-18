@@ -14,6 +14,8 @@
 #define PATH "/org/mpris/MediaPlayer2"
 #define PLAYER "org.mpris.MediaPlayer2.Player"
 
+#define ART_LIMIT (8 * 1024 * 1024)
+
 struct music {
     GDBusConnection *bus;
     GHashTable *players;
@@ -25,7 +27,15 @@ struct music {
     cairo_surface_t *art;
 };
 
-#define ART_LIMIT (8 * 1024 * 1024)
+typedef struct {
+    GDBusProxy *proxy;
+    GVariant *track;
+    gint64 next_read;
+    gint64 position;
+    gboolean playing;
+    gboolean pending;
+    gboolean discard;
+} Player;
 
 static size_t
 art_write(char *data, size_t size, size_t count, void *userdata)
@@ -88,10 +98,11 @@ art_decode(GByteArray *bytes, GCancellable *cancel)
 static void
 art_load(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
 {
+    (void)source;
+
     const char *url = data;
     g_autoptr(GByteArray) bytes = g_byte_array_new();
     cairo_surface_t *surface = NULL;
-    (void)source;
 
     if (g_str_has_prefix(url, "file://") || g_path_is_absolute(url)) {
         g_autofree char *path = g_path_is_absolute(url) ? g_strdup(url) :
@@ -135,6 +146,7 @@ art_load(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
             curl_easy_cleanup(curl);
         }
     }
+
     g_task_return_pointer(task, surface, (GDestroyNotify)cairo_surface_destroy);
 }
 
@@ -166,16 +178,6 @@ art_update(Music *music, const char *url)
 
     return music->art;
 }
-
-typedef struct {
-    GDBusProxy *proxy;
-    GVariant *track;
-    gint64 next_read;
-    gint64 position;
-    gboolean playing;
-    gboolean pending;
-    gboolean discard;
-} Player;
 
 static void
 player_clear(gpointer data)
@@ -257,9 +259,10 @@ read_progress(Player *player, GVariant *meta, MusicInfo *info)
 static void
 player_ready(GObject *source, GAsyncResult *result, gpointer data)
 {
+    (void)source;
+
     Player *player = data;
     g_autoptr(GError) error = NULL;
-    (void)source;
 
     player->proxy = g_dbus_proxy_new_finish(result, &error);
     if (!player->proxy)
@@ -284,13 +287,14 @@ static void
 owner_changed(GDBusConnection *bus, const char *sender, const char *path,
               const char *interface, const char *signal, GVariant *args, gpointer data)
 {
-    Music *music = data;
-    const char *name, *old, *owner;
     (void)bus;
     (void)sender;
     (void)path;
     (void)interface;
     (void)signal;
+
+    Music *music = data;
+    const char *name, *old, *owner;
 
     g_variant_get(args, "(&s&s&s)", &name, &old, &owner);
     if (*old)
@@ -306,6 +310,7 @@ music_new(void)
     g_autoptr(GError) error = NULL;
     g_mutex_init(&music->lock);
     music->players = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, player_unref);
+
     music->bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
     if (!music->bus) {
         g_debug("MPRIS: %s", error->message);
@@ -379,7 +384,10 @@ music_snapshot(Music *music, MusicInfo *info)
     const char *selected = NULL;
     Player *best = NULL;
     int score = 0;
-    *info = (MusicInfo){ .title = "No player", .status = "Open a music app" };
+    *info = (MusicInfo) {
+        .title = "No player",
+        .status = "Open a music app"
+    };
 
     g_hash_table_iter_init(&iter, music->players);
     while (g_hash_table_iter_next(&iter, &key, &value)) {

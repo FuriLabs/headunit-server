@@ -8,7 +8,7 @@
 
 #include <glib.h>
 
-typedef struct telephony Telephony;
+#define CONTACT_PAGE_SIZE 8
 
 typedef enum {
     CALL_NONE,
@@ -18,6 +18,8 @@ typedef enum {
     CALL_HISTORY,
     CALL_HANGUP
 } CallRequest;
+
+typedef struct telephony Telephony;
 
 typedef struct {
     guint generation;
@@ -30,8 +32,6 @@ typedef struct {
     gboolean can_dial;
     gboolean busy;
 } CallInfo;
-
-#define CONTACT_PAGE_SIZE 8
 
 typedef struct {
     guint revision;

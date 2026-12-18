@@ -32,6 +32,8 @@
 #define LIGHT_DIM 0x4e6377
 #define LIGHT_ACCENT 0x12649b
 
+typedef struct preferences Preferences;
+
 typedef enum {
     PAGE_HOME,
     PAGE_MEDIA,
@@ -93,8 +95,6 @@ typedef struct {
     const char *label;
     shell_action action;
 } shell_button;
-
-typedef struct preferences Preferences;
 
 typedef struct {
     shell_page page;

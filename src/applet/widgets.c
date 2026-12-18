@@ -464,9 +464,11 @@ draw_button(cairo_t *cr, const shell_state *state, int index)
 
     if (index == state->pressed)
         fill = state->light ? 0x28445d : 0xe0f6ff;
+
     if (index == state->focus && !selected)
         rounded_rect(cr, b->x - 4, b->y - 4, b->w + 8, b->h + 8, radius + 4,
                      primary ? (state->light ? LIGHT_TEXT : COLOR_TEXT) : accent);
+
     rounded_rect(cr, b->x, b->y, b->w, b->h, radius, fill);
     cairo_save(cr);
     cairo_translate(cr, b->x + b->w / 2, b->y + b->h / 2);

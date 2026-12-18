@@ -94,9 +94,9 @@ open_settings(const char *id, const char *key, const char *optional, gboolean *a
 static void
 changed(GSettings *settings, const char *key, gpointer data)
 {
-    Preferences *prefs = data;
     (void)settings;
     (void)key;
+    Preferences *prefs = data;
     g_atomic_int_set(&prefs->dirty, TRUE);
 }
 
@@ -323,7 +323,11 @@ static const shell_button driving[] = {
     { 842, 174, 378, 326, "Right-hand drive", ACTION_DRIVING }
 };
 
-static const shell_page sections[] = { PAGE_SETTINGS, PAGE_DRIVING, PAGE_ABOUT };
+static const shell_page sections[] = {
+    PAGE_SETTINGS,
+    PAGE_DRIVING,
+    PAGE_ABOUT
+};
 
 int
 settings_buttons(shell_page page, const shell_button **buttons)

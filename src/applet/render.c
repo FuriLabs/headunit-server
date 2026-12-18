@@ -718,7 +718,10 @@ invalidate(cairo_region_t *region, cairo_surface_t *surface, int x, int y, int w
     int right = ((x + w) * width + SHELL_WIDTH - 1) / SHELL_WIDTH;
     int bottom = ((y + h) * height + SHELL_HEIGHT - 1) / SHELL_HEIGHT;
     cairo_rectangle_int_t rect = {
-        left, top, MIN(width, (right + 1) & ~1) - left, MIN(height, (bottom + 1) & ~1) - top
+        left,
+        top,
+        MIN(width, (right + 1) & ~1) - left,
+        MIN(height, (bottom + 1) & ~1) - top
     };
 
     cairo_region_union_rectangle(region, &rect);

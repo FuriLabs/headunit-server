@@ -16,7 +16,8 @@ typedef struct shell Shell;
 
 typedef struct {
     int64_t id[2];
-    int x[2], y[2];
+    int x[2];
+    int y[2];
     unsigned count;
     int pinching;
 } ShellTouches;

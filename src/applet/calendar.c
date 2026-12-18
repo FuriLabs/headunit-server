@@ -87,8 +87,9 @@ static gboolean
 add_instance(ICalComponent *component, ICalTime *start, ICalTime *end,
              gpointer data, GCancellable *cancel, GError **error)
 {
-    EventQuery *query = data;
     (void)error;
+
+    EventQuery *query = data;
 
     if (g_cancellable_is_cancelled(cancel))
         return FALSE;
@@ -133,6 +134,7 @@ add_instance(ICalComponent *component, ICalTime *start, ICalTime *end,
         if (!all_day) {
             event->start_minute = g_date_time_compare(from, day) < 0 ? 0 :
                                   g_date_time_get_hour(from) * 60 + g_date_time_get_minute(from);
+
             event->end_minute = -1;
             if (!instant)
                 event->end_minute = g_date_time_compare(until, next) >= 0 ? 1440 :
@@ -153,6 +155,7 @@ static void
 read_month(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
 {
     (void)source;
+
     GDateTime *first = data;
     g_autoptr(GDateTime) end = g_date_time_add_months(first, 1);
     CalendarMonth *month = g_new0(CalendarMonth, 1);
@@ -256,6 +259,7 @@ calendar_update(Calendar *calendar, const GDate *date)
     guint month = g_date_get_month(date);
     guint key = year * 12 + month;
     gint64 now = g_get_monotonic_time();
+
     if (calendar->key != key) {
         stop_read(calendar);
         g_clear_pointer(&calendar->month, month_free);
@@ -280,6 +284,7 @@ calendar_update(Calendar *calendar, const GDate *date)
         g_task_set_task_data(calendar->task, first, (GDestroyNotify)g_date_time_unref);
         g_task_run_in_thread(calendar->task, read_month);
     }
+
     return calendar->month;
 }
 

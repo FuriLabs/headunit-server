@@ -56,8 +56,8 @@ read_field(GVariant *args, guint index, char *dest, gsize size)
 static GDBusMessage *
 observe(GDBusConnection *bus, GDBusMessage *message, gboolean incoming, gpointer data)
 {
-    Inbox *inbox = data;
     (void)bus;
+    Inbox *inbox = data;
 
     if (!incoming || g_dbus_message_get_message_type(message) != G_DBUS_MESSAGE_TYPE_METHOD_CALL)
         return message;
