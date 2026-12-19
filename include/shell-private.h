@@ -11,6 +11,7 @@
 #include "calendar.h"
 #include "location.h"
 #include "motion.h"
+#include "map.h"
 #include "music.h"
 #include "telephony.h"
 #include "notifications.h"
@@ -124,6 +125,9 @@ typedef struct {
     gboolean dragging;
     Contact selected;
     Battery *battery;
+    Map *map;
+    guint64 map_revision;
+    gboolean map_touching;
     Location *location;
     LocationInfo readings;
     Calendar *calendar;

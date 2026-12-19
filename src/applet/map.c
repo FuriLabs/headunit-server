@@ -1,0 +1,2128 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
+ */
+
+#include "map.h"
+#include "navigation.h"
+#include "widgets.h"
+
+#include <gio/gio.h>
+#include <math.h>
+
+#define RESULTS 5
+#define ROWS 4
+
+#define PANEL_WIDTH 580
+#define PANEL_HEIGHT 70
+#define PANEL_ACTION 50
+#define PANEL_INSET 10
+#define PANEL_GAP 8
+#define CONTROL_X 20
+#define CONTROL_WIDTH 64
+#define CONTROL_HEIGHT 64
+#define CONTROL_STEP 76
+#define MAP_MARGIN 20
+#define ROW_GAP 12
+#define SPEED_WIDTH 80
+#define SPEED_LIMIT_SIZE 64
+#define CREDIT_WIDTH 332
+#define CREDIT_HEIGHT 28
+#define CREDIT_SPLIT 202
+#define OVERLAY_DURATION (180 * G_TIME_SPAN_MILLISECOND)
+#define COVERAGE_HEIGHT 60
+#define COVERAGE_WIDTH 540
+#define OPTION_ZOOM_Y 108
+#define OPTION_CAMERA_Y 188
+#define OPTION_UNITS_Y 268
+#define OPTION_AVOID_Y 393
+#define OPTION_CREDITS_Y 520
+#define SHEET_TAB_WIDTH 240
+#define SEARCH_SPACE_WIDTH 548
+#define SEARCH_BACKSPACE_X 568
+#define SEARCH_SUBMIT_X 684
+#define PIN_BUTTON_WIDTH 196
+#define OVERVIEW_SAMPLES 2048
+
+enum {
+    HISTORY,
+    BOOKMARKS,
+    FAVOURITES,
+    OPTIONS
+};
+
+enum {
+    ICON_SEARCH,
+    ICON_BOOKMARK,
+    ICON_SETTINGS,
+    ICON_NO_LOCATION,
+    ICON_PLUS,
+    ICON_MINUS,
+    ICON_LOCATION,
+    ICON_ZOOM_OUT,
+    ICON_ROUTE,
+    ICON_START,
+    ICON_STOP,
+    ICON_CLOSE,
+    ICON_POINT,
+    ICON_WAIT,
+    ICON_BACKSPACE,
+    ICON_OVERVIEW
+};
+
+typedef enum {
+    BROWSE,
+    KEYBOARD,
+    PLACES,
+    PIN,
+    BUILDING,
+    PREVIEW,
+    GUIDANCE
+} MapMode;
+
+typedef struct {
+    headunit_touch_action action;
+    int x;
+    int y;
+    int width;
+    double scale;
+} MapTouch;
+
+typedef struct {
+    cairo_rectangle_int_t body;
+    cairo_rectangle_int_t action;
+    cairo_rectangle_int_t close;
+} PanelLayout;
+
+struct map {
+    GAsyncQueue *input;
+    OrganicMapsEngine *engine;
+    cairo_surface_t *frame;
+    uint64_t serial;
+    guint64 revision;
+    gboolean started;
+    gboolean light;
+    gboolean fresh;
+    gboolean pressed;
+    gboolean dragged;
+    gboolean pan_allowed;
+    gboolean centered;
+    gboolean located;
+    gboolean positioned;
+    int start_x;
+    int start_y;
+    int last_x;
+    int last_y;
+    OrganicMapsFix fix;
+    OrganicMapsPlace destination;
+    OrganicMapsPlace places[RESULTS];
+    gboolean choosing_start;
+    gboolean manual;
+    gboolean searching;
+    gboolean failed;
+    gboolean no_regions;
+    gint64 search_at;
+    gint64 coverage_at;
+    gint64 region_checked;
+    OrganicMapsCoordinate region_position;
+    GHashTable *region_attempts;
+    int suggestions;
+    char coverage[160];
+    Navigation nav;
+    unsigned avoid;
+    unsigned variant;
+    gboolean clock_12h;
+    gboolean no_alternative;
+    gboolean overview;
+    gint64 arrival_minute;
+    MapMode mode;
+    OrganicMapsSpeedCamera camera;
+    OrganicMapsPreferences prefs;
+    OrganicMapsPlace items[ROWS];
+    uint64_t ids[ROWS];
+    size_t offset;
+    size_t total;
+    gboolean sheet;
+    int tab;
+    int rows;
+    int count;
+    char locale[3];
+    char query[512];
+    char status[160];
+    char failure[160];
+    Map *overlay_snapshot;
+    Map *overlay_previous;
+    int overlay_kind;
+    gint64 overlay_at;
+    double overlay_progress;
+    guint64 overlay_revision;
+};
+
+static const unsigned exclusions[] = {
+    OM_AVOID_TOLL,
+    OM_AVOID_MOTORWAY,
+    OM_AVOID_FERRY,
+    OM_AVOID_UNPAVED
+};
+
+static const char *roads[] = {
+    "Tolls",
+    "Highways",
+    "Ferries",
+    "Unpaved"
+};
+
+static const char *tabs[] = {
+    "History",
+    "Bookmarks",
+    "Favourites"
+};
+
+static const char keys[] = "1234567890QWERTYUIOPASDFGHJKL-ZXCVBNM.,'";
+
+static gboolean
+contains(cairo_rectangle_int_t rect, int x, int y)
+{
+    return x >= rect.x && x < rect.x + rect.width &&
+           y >= rect.y && y < rect.y + rect.height;
+}
+
+static int
+row_y(void)
+{
+    return DASHBOARD_HEIGHT - MAP_MARGIN - PANEL_HEIGHT;
+}
+
+static cairo_rectangle_int_t
+control_rect(int index)
+{
+    return (cairo_rectangle_int_t) {
+        CONTROL_X,
+        row_y() + (PANEL_HEIGHT - CONTROL_HEIGHT) / 2 - (2 - index) * CONTROL_STEP,
+        CONTROL_WIDTH,
+        CONTROL_HEIGHT
+    };
+}
+
+static cairo_rectangle_int_t
+speed_rect(int width)
+{
+    return (cairo_rectangle_int_t) {
+        width - MAP_MARGIN - SPEED_WIDTH,
+        row_y(),
+        SPEED_WIDTH,
+        PANEL_HEIGHT
+    };
+}
+
+static cairo_rectangle_int_t
+limit_rect(int width)
+{
+    cairo_rectangle_int_t speed = speed_rect(width);
+    return (cairo_rectangle_int_t) {
+        speed.x + (speed.width - SPEED_LIMIT_SIZE) / 2,
+        speed.y - ROW_GAP - SPEED_LIMIT_SIZE,
+        SPEED_LIMIT_SIZE,
+        SPEED_LIMIT_SIZE
+    };
+}
+
+static PanelLayout
+panel_layout(const Map *map, int width)
+{
+    int left = CONTROL_X + CONTROL_WIDTH + ROW_GAP;
+    int right = speed_rect(width).x - ROW_GAP;
+    int w = MIN(map->mode == GUIDANCE ? 470 : PANEL_WIDTH, right - left);
+    int x = right - w;
+    int y = row_y();
+    int button_y = y + (PANEL_HEIGHT - PANEL_ACTION) / 2;
+    PanelLayout layout = {
+        .body = {
+            x,
+            y,
+            w,
+            PANEL_HEIGHT
+        }
+    };
+
+    right = x + w - PANEL_INSET;
+    if (map->mode != GUIDANCE) {
+        layout.close = (cairo_rectangle_int_t) {
+            right - PANEL_ACTION,
+            button_y,
+            PANEL_ACTION,
+            PANEL_ACTION
+        };
+
+        right = layout.close.x - PANEL_GAP;
+    }
+
+    layout.action = (cairo_rectangle_int_t) {
+        right - PANEL_ACTION,
+        button_y,
+        PANEL_ACTION,
+        PANEL_ACTION
+    };
+
+    return layout;
+}
+
+static int
+control_at(int x, int y)
+{
+    for (int i = 0; i < 3; i++)
+        if (contains(control_rect(i), x, y))
+            return i;
+
+    return -1;
+}
+
+static cairo_rectangle_int_t
+overview_rect(void)
+{
+    cairo_rectangle_int_t rect = control_rect(0);
+    rect.y -= CONTROL_STEP;
+    return rect;
+}
+
+static cairo_rectangle_int_t
+coverage_rect(void)
+{
+    return (cairo_rectangle_int_t) {
+        CONTROL_X,
+        MAP_MARGIN + CONTROL_HEIGHT + ROW_GAP,
+        COVERAGE_WIDTH,
+        COVERAGE_HEIGHT
+    };
+}
+
+static cairo_rectangle_int_t
+credit_rect(const Map *map, int width)
+{
+    int x = width - MAP_MARGIN - CREDIT_WIDTH;
+    int y = MAP_MARGIN;
+
+    if ((map->mode == PIN && x < 424) || (map->mode == PREVIEW && x < 582))
+        y = 100;
+
+    return (cairo_rectangle_int_t) {
+        x,
+        y,
+        CREDIT_WIDTH,
+        CREDIT_HEIGHT
+    };
+}
+
+static void
+open_credit(gboolean organic)
+{
+    g_autoptr(GError) error = NULL;
+    const char *uri = organic ? "https://organicmaps.app" : "https://openstreetmap.org/copyright";
+    if (!g_app_info_launch_default_for_uri(uri, NULL, &error))
+        g_warning("Map data licence: %s", error->message);
+}
+
+static gboolean
+speed_visible(const Map *map)
+{
+    return map->located && isfinite(map->fix.speed) && map->fix.speed >= 0;
+}
+
+static double
+speed_value(const Map *map, double mps)
+{
+    return mps * (map->prefs.units == OM_IMPERIAL ? 3600.0 / 1609.344 : 3.6);
+}
+
+static void
+read_frame(Map *map)
+{
+    /* The engine writes directly into the Cairo surface and only returns new frames. */
+    cairo_surface_flush(map->frame);
+    int stride = cairo_image_surface_get_stride(map->frame);
+    if (organicmaps_frame(map->engine, cairo_image_surface_get_data(map->frame),
+                          stride * DASHBOARD_HEIGHT, stride, &map->serial)) {
+        cairo_surface_mark_dirty(map->frame);
+        map->revision++;
+    }
+
+    map->fresh = FALSE;
+}
+
+static void
+route_changed(Map *map, gboolean geometry)
+{
+    if (map->mode != BUILDING && map->mode != PREVIEW && map->mode != GUIDANCE)
+        return;
+
+    OrganicMapsRoute route;
+    if (!organicmaps_route_status(map->engine, &route))
+        return;
+
+    if (!route.ready || route.finished || route.rebuilding)
+        map->nav.open = FALSE;
+
+    if (route.finished) {
+        organicmaps_stop(map->engine);
+        map->mode = PIN;
+        map->overview = FALSE;
+        g_strlcpy(map->status, "You have arrived", sizeof map->status);
+    } else if (route.rebuilding || route.building) {
+        map->nav.rebuilding = route.rebuilding;
+        g_strlcpy(map->status, route.rebuilding ? "Rerouting..." : "Finding route...", sizeof map->status);
+    } else if (route.ready) {
+        if (map->nav.rebuilding)
+            map->overview = FALSE;
+
+        if (map->mode == BUILDING) {
+            map->mode = PREVIEW;
+            map->nav.open = map->manual;
+        }
+
+        map->status[0] = 0;
+        navigation_update(&map->nav, map->engine, geometry || map->mode == PREVIEW);
+    } else if (route.result != OM_ROUTE_PENDING) {
+        char id[256];
+        map->mode = PIN;
+        map->overview = FALSE;
+        map->manual = FALSE;
+
+        if (route.missing && organicmaps_missing(map->engine, 0, id, sizeof id))
+            g_snprintf(map->status, sizeof map->status, "Missing map: %s", id);
+        else
+            g_strlcpy(map->status, "No route found. Check regional maps.", sizeof map->status);
+    }
+
+    map->revision++;
+}
+
+static gboolean
+group(Map *map, int tab, OrganicMapsGroup *result)
+{
+    size_t count;
+    if (!organicmaps_group_count(map->engine, &count))
+        return FALSE;
+
+    for (size_t i = 0; i < count; i++) {
+        if (organicmaps_group(map->engine, i, result) && !strcmp(result->name, tabs[tab]))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+static void
+load_sheet(Map *map)
+{
+    OrganicMapsGroup category = { 0 };
+    size_t count = 0;
+
+    if (map->tab == HISTORY)
+        organicmaps_history_count(map->engine, &count);
+    else if (group(map, map->tab, &category))
+        count = category.bookmarks;
+
+    map->total = count;
+    /* Deleting entries may leave the current page past the end of the list. */
+    if (map->offset >= count)
+        map->offset = count ? (count - 1) / ROWS * ROWS : 0;
+
+    map->rows = 0;
+    for (size_t i = map->offset; i < count && map->rows < ROWS; i++) {
+        OrganicMapsPlace *place = &map->items[map->rows];
+        *place = (OrganicMapsPlace) { 0 };
+        if (map->tab == HISTORY) {
+            char locale[64];
+            if (!organicmaps_history_get(map->engine, i, locale, sizeof locale,
+                                         place->name, sizeof place->name))
+                break;
+        } else {
+            OrganicMapsBookmark item;
+            if (!organicmaps_bookmark(map->engine, category.id, i, &item))
+                break;
+
+            place->position = item.position;
+            g_strlcpy(place->name, item.name, sizeof place->name);
+            map->ids[map->rows] = item.id;
+        }
+
+        map->rows++;
+    }
+}
+
+static void
+check_local_maps(Map *map)
+{
+    size_t count;
+    if (organicmaps_local_maps(map->engine, &count)) {
+        OrganicMapsLocalMap local;
+        /* World maps alone do not provide regional street-level search. */
+        map->no_regions = TRUE;
+        for (size_t i = 0; i < count; i++) {
+            if (organicmaps_local_map(map->engine, i, &local) &&
+                strcmp(local.id, "World") && strcmp(local.id, "WorldCoasts")) {
+                map->no_regions = FALSE;
+                break;
+            }
+        }
+    }
+}
+
+static void
+check_region(Map *map, gint64 now)
+{
+    OrganicMapsCoordinate position = map->fix.position;
+    OrganicMapsCoordinate previous = map->region_position;
+
+    /* Don't look up the region on every fix unless enough time or distance has passed. */
+    if (map->region_checked && now - map->region_checked < 60 * G_USEC_PER_SEC &&
+        organicmaps_distance(previous.latitude, previous.longitude,
+                             position.latitude, position.longitude) < 500)
+        return;
+
+    map->region_checked = now;
+    map->region_position = position;
+
+    OrganicMapsRegion region;
+    if (!organicmaps_region_at(map->engine, position, &region) || !region.leaf ||
+        (region.status != OM_ABSENT && region.status != OM_FAILED))
+        return;
+
+    if (!map->region_attempts)
+        map->region_attempts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+
+    /* Back off per region so failed downloads are not retried at every location fix. */
+    gint64 *attempt = g_hash_table_lookup(map->region_attempts, region.id);
+    if (attempt && now - *attempt < 5 * 60 * G_USEC_PER_SEC)
+        return;
+
+    if (!attempt) {
+        attempt = g_new(gint64, 1);
+        g_hash_table_insert(map->region_attempts, g_strdup(region.id), attempt);
+    }
+
+    *attempt = now;
+    OrganicMapsMapAction action = region.status == OM_FAILED ? OM_RETRY : OM_DOWNLOAD;
+    if (!organicmaps_manage(map->engine, region.id, action))
+        g_warning("Could not download %s: %s", region.id, organicmaps_error());
+}
+
+static void
+changed(OrganicMapsEngine *engine, unsigned events, void *data)
+{
+    Map *map = data;
+
+    if (events & OM_EVENT_SPEED_CAMERA) {
+        organicmaps_speed_camera(engine, &map->camera);
+        map->revision++;
+    }
+
+    if (map->sheet && map->tab != OPTIONS && (events & (OM_EVENT_HISTORY | OM_EVENT_BOOKMARKS))) {
+        load_sheet(map);
+        map->revision++;
+    }
+
+    if (events & OM_EVENT_SETTINGS) {
+        organicmaps_preferences(engine, &map->prefs);
+        organicmaps_car_avoidances(engine, &map->avoid);
+        map->revision++;
+    }
+
+    /* Defer frame readback until the map is visible. */
+    if (events & OM_EVENT_FRAME)
+        map->fresh = TRUE;
+
+    if ((events & OM_EVENT_SEARCH) && map->searching) {
+        size_t count;
+        int done;
+        if (organicmaps_results(engine, &count, &done)) {
+            map->count = 0;
+            map->suggestions = 0;
+            /* Show suggestions first when typing then fill the other slots with places. */
+            if (map->mode == KEYBOARD) {
+                for (int i = 0; i < 2; i++) {
+                    OrganicMapsPlace *item = &map->places[i];
+                    *item = (OrganicMapsPlace) { 0 };
+                    if (!organicmaps_suggestion(engine, i, item->name, sizeof item->name) ||
+                        !item->name[0])
+                        break;
+
+                    g_strstrip(item->name);
+                    if (!item->name[0])
+                        break;
+
+                    map->suggestions++;
+                    map->count++;
+                }
+            }
+
+            for (size_t i = 0; i < count && map->count < RESULTS; i++) {
+                OrganicMapsPlace *item = &map->places[map->count];
+                if (!organicmaps_place(engine, i, item))
+                    continue;
+
+                gboolean duplicate = FALSE;
+                if (map->mode == KEYBOARD) {
+                    for (int j = 0; j < map->count; j++) {
+                        if (!g_ascii_strcasecmp(item->name, map->places[j].name)) {
+                            duplicate = TRUE;
+                            break;
+                        }
+                    }
+                }
+
+                if (!duplicate)
+                    map->count++;
+            }
+
+            if (done)
+                map->searching = FALSE;
+
+            map->revision++;
+        }
+    }
+
+    if (events & (OM_EVENT_ROUTE | OM_EVENT_GUIDANCE))
+        route_changed(map, events & OM_EVENT_ROUTE);
+
+    if ((events & OM_EVENT_STORAGE) && map->no_regions)
+        check_local_maps(map);
+
+    /* Storage changes need an immediate coverage check */
+    if (events & OM_EVENT_STORAGE)
+        map->coverage_at = g_get_monotonic_time();
+    else if ((events & OM_EVENT_VIEWPORT) && !map->coverage_at)
+        map->coverage_at = g_get_monotonic_time() + 200000;
+}
+
+static void
+start(Map *map, gboolean light)
+{
+    g_autofree char *writable = g_build_filename(g_get_user_data_dir(), "headunit-server", "maps", NULL);
+
+    map->started = TRUE;
+    map->revision++;
+
+    if (g_mkdir_with_parents(writable, 0700) < 0) {
+        g_strlcpy(map->failure, "Cannot open map storage", sizeof map->failure);
+        return;
+    }
+
+    map->engine = organicmaps_create("/usr/share/organicmaps/data", writable);
+    if (!map->engine) {
+        g_warning("Organic Maps: %s", organicmaps_error());
+        g_strlcpy(map->failure, "Check the Organic Maps data installation", sizeof map->failure);
+        return;
+    }
+
+    map->frame = cairo_image_surface_create(CAIRO_FORMAT_RGB24, SHELL_WIDTH, DASHBOARD_HEIGHT);
+    if (cairo_surface_status(map->frame) != CAIRO_STATUS_SUCCESS ||
+        !organicmaps_set_callback(map->engine, changed, map) ||
+        !organicmaps_display(map->engine, SHELL_WIDTH, DASHBOARD_HEIGHT, 1.5)) {
+        g_warning("Map display: %s", organicmaps_error());
+        g_strlcpy(map->failure, "Map display unavailable", sizeof map->failure);
+        g_clear_pointer(&map->engine, organicmaps_destroy);
+        return;
+    }
+
+    check_local_maps(map);
+    map->coverage_at = g_get_monotonic_time() + 500000;
+    organicmaps_preferences(map->engine, &map->prefs);
+    organicmaps_car_avoidances(map->engine, &map->avoid);
+    organicmaps_set_auto_zoom(map->engine, map->prefs.auto_zoom);
+    map->light = light;
+    organicmaps_style(map->engine, !light, FALSE, TRUE);
+}
+
+static void
+location(Map *map, const LocationInfo *info)
+{
+    if (info->status != LOCATION_READY || !isfinite(info->latitude) || !isfinite(info->longitude) ||
+        fabs(info->latitude) > 90 || fabs(info->longitude) > 180) {
+        if (map->located) {
+            organicmaps_location_lost(map->engine);
+            map->revision++;
+        }
+
+        map->located = FALSE;
+        return;
+    }
+
+    /* The shell renders more often than GeoClue provides new fixes. */
+    if (map->located && map->fix.timestamp == info->timestamp)
+        return;
+
+    map->fix = (OrganicMapsFix) {
+        {
+            info->latitude,
+            info->longitude
+        },
+        info->timestamp,
+        info->accuracy,
+        info->speed_mps,
+        info->bearing
+    };
+
+    gboolean located = organicmaps_location(map->engine, &map->fix);
+    if (!located && map->located)
+        map->revision++;
+
+    map->located = located;
+    if (!map->located)
+        return;
+
+    check_region(map, g_get_monotonic_time());
+
+    if (info->bearing >= 0)
+        organicmaps_compass(map->engine, info->bearing);
+
+    /* Keep the position centered and preserve zoom while browsing */
+    if (map->centered && map->mode == BROWSE) {
+        OrganicMapsCamera camera;
+        int zoom = 15;
+        if (map->positioned && organicmaps_camera(map->engine, &camera))
+            zoom = CLAMP(camera.zoom, 1, 20);
+
+        organicmaps_center(map->engine, map->fix.position, zoom, FALSE);
+        map->positioned = TRUE;
+    }
+
+    map->revision++;
+}
+
+static void
+pin(Map *map, const OrganicMapsPlace *place)
+{
+    map->manual = FALSE;
+    map->choosing_start = FALSE;
+    map->destination = *place;
+    map->centered = FALSE;
+    map->status[0] = 0;
+    map->mode = PIN;
+    organicmaps_marker(map->engine, &place->position);
+    organicmaps_center(map->engine, place->position, 16, TRUE);
+}
+
+static void
+cancel_query(Map *map)
+{
+    if (map->searching)
+        organicmaps_cancel_search(map->engine);
+
+    map->searching = FALSE;
+    map->failed = FALSE;
+    map->search_at = 0;
+    map->suggestions = 0;
+    map->count = 0;
+}
+
+static void
+begin_query(Map *map, gboolean start)
+{
+    cancel_query(map);
+    map->choosing_start = start;
+    map->query[0] = 0;
+    map->mode = KEYBOARD;
+}
+
+static void
+search(Map *map, gboolean submit)
+{
+    cancel_query(map);
+    g_autofree char *query = g_strdup(map->query);
+    if (!*g_strstrip(query))
+        return;
+
+    OrganicMapsCamera camera;
+    OrganicMapsCoordinate center = map->fix.position;
+    if (map->choosing_start)
+        center = map->destination.position;
+    else if (!map->located && organicmaps_camera(map->engine, &camera))
+        center = camera.center;
+
+    const char *language = g_get_language_names()[0];
+    g_strlcpy(map->locale, strlen(language) >= 2 ? language : "en", sizeof map->locale);
+
+    /* A trailing space marks the last search token as complete for Organic Maps. */
+    g_autofree char *term = submit ? g_strconcat(query, " ", NULL) : NULL;
+    map->searching = organicmaps_search(map->engine, term ? term : map->query, map->locale, center, 30000, FALSE);
+    map->failed = !map->searching;
+
+    if (submit) {
+        map->mode = PLACES;
+        if (map->searching)
+            organicmaps_history_add(map->engine, map->locale, query);
+    }
+
+    map->revision++;
+}
+
+static void
+save_place(Map *map, int tab)
+{
+    OrganicMapsGroup category = { 0 };
+    uint64_t id;
+    int ready = 0;
+    OrganicMapsImport status;
+    organicmaps_bookmarks_status(map->engine, &ready, &status);
+    if (!ready) {
+        g_strlcpy(map->status, "Bookmarks still loading", sizeof map->status);
+        return;
+    }
+
+    if (group(map, tab, &category)) {
+        for (size_t i = 0; i < category.bookmarks; i++) {
+            OrganicMapsBookmark item;
+            if (organicmaps_bookmark(map->engine, category.id, i, &item) &&
+                fabs(item.position.latitude - map->destination.position.latitude) < 0.00001 &&
+                fabs(item.position.longitude - map->destination.position.longitude) < 0.00001) {
+                g_strlcpy(map->status, "Already saved", sizeof map->status);
+                return;
+            }
+        }
+    } else if (!organicmaps_group_create(map->engine, tabs[tab], &category.id)) {
+        g_strlcpy(map->status, "Cannot create folder", sizeof map->status);
+        return;
+    }
+
+    if (organicmaps_bookmark_add(map->engine, category.id, map->destination.position,
+                                 map->destination.name, &id))
+        g_snprintf(map->status, sizeof map->status, "Saved to %s", tabs[tab]);
+    else
+        g_strlcpy(map->status, "Cannot save place", sizeof map->status);
+}
+
+static void
+sheet_tap(Map *map, int x, int y)
+{
+    if (x < 0 || x >= 800)
+        return;
+
+    if (y < 110) {
+        if (x >= 720) {
+            map->sheet = FALSE;
+            return;
+        }
+
+        if (map->tab == OPTIONS || x % SHEET_TAB_WIDTH >= SHEET_TAB_WIDTH - 8)
+            return;
+        map->tab = x / SHEET_TAB_WIDTH;
+        map->offset = 0;
+    } else if (map->tab == OPTIONS) {
+        if (y >= OPTION_CREDITS_Y && y < OPTION_CREDITS_Y + 50) {
+            if (x < 394 || x >= 406)
+                open_credit(x >= 406);
+        } else if (y >= OPTION_ZOOM_Y && y < OPTION_ZOOM_Y + 68) {
+            if (organicmaps_set_auto_zoom(map->engine, !map->prefs.auto_zoom))
+                map->prefs.auto_zoom = !map->prefs.auto_zoom;
+        } else if (y >= OPTION_CAMERA_Y && y < OPTION_CAMERA_Y + 68) {
+            OrganicMapsSpeedMode mode = map->prefs.speed_mode == OM_SPEED_AUTO ? OM_SPEED_ALWAYS :
+                                        map->prefs.speed_mode == OM_SPEED_ALWAYS ? OM_SPEED_NEVER : OM_SPEED_AUTO;
+            if (organicmaps_set_speed_mode(map->engine, mode))
+                map->prefs.speed_mode = mode;
+        } else if (y >= OPTION_UNITS_Y && y < OPTION_UNITS_Y + 68) {
+            OrganicMapsUnits units = map->prefs.units == OM_METRIC ? OM_IMPERIAL : OM_METRIC;
+            if (organicmaps_set_units(map->engine, units))
+                map->prefs.units = units;
+        } else if (y >= OPTION_AVOID_Y && y < OPTION_AVOID_Y + 68) {
+            unsigned mask = map->avoid ^ exclusions[x / 200];
+            if (organicmaps_set_car_avoidances(map->engine, mask))
+                map->avoid = mask;
+        }
+
+        return;
+    } else if (y >= 510) {
+        if (x < 200 && map->offset)
+            map->offset -= ROWS;
+        else if (x >= 600 && map->offset + ROWS < map->total)
+            map->offset += ROWS;
+        else if (x >= 240 && x < 560 && map->tab == HISTORY)
+            organicmaps_history_clear(map->engine);
+    } else if (y >= 120) {
+        int row = (y - 120) / 96;
+        if (row >= map->rows)
+            return;
+
+        OrganicMapsPlace *item = &map->items[row];
+        if (map->tab == HISTORY) {
+            g_strlcpy(map->query, item->name, sizeof map->query);
+            map->sheet = FALSE;
+            search(map, TRUE);
+        } else if (x >= 700) {
+            organicmaps_bookmark_delete(map->engine, map->ids[row]);
+        } else {
+            map->sheet = FALSE;
+            pin(map, item);
+        }
+    }
+
+    if (map->sheet)
+        load_sheet(map);
+}
+
+static void
+plan(Map *map, OrganicMapsCoordinate start, gboolean manual)
+{
+    map->manual = manual;
+    map->choosing_start = FALSE;
+    map->mode = PIN;
+    OrganicMapsCoordinate points[] = {
+        start,
+        map->destination.position
+    };
+
+    map->overview = FALSE;
+    map->nav = (Navigation) { 0 };
+    map->variant = 0;
+    map->no_alternative = FALSE;
+
+    if (organicmaps_route(map->engine, points, G_N_ELEMENTS(points), OM_CAR, map->avoid)) {
+        map->mode = BUILDING;
+        g_strlcpy(map->status, "Finding route...", sizeof map->status);
+    } else {
+        g_strlcpy(map->status, "Could not plan route", sizeof map->status);
+    }
+}
+
+static void
+choose(Map *map, const OrganicMapsPlace *place)
+{
+    if (map->choosing_start)
+        plan(map, place->position, TRUE);
+    else
+        pin(map, place);
+}
+
+static void
+keyboard(Map *map, int x, int y, int width)
+{
+    x -= (width - 800) / 2;
+    if (x < 0 || x >= 800)
+        return;
+
+    if (y < 106 && x >= 710) {
+        cancel_query(map);
+        map->mode = map->choosing_start ? PIN : BROWSE;
+        map->choosing_start = FALSE;
+        return;
+    }
+
+    if (map->mode != KEYBOARD || (y >= 106 && y < 190)) {
+        int row = map->mode == KEYBOARD ? x / 268 : (y - 120) / 94;
+        if (y >= (map->mode == KEYBOARD ? 106 : 120) && row < map->count) {
+            OrganicMapsPlace place = map->places[row];
+            if (row < map->suggestions) {
+                g_strlcpy(map->query, place.name, sizeof map->query);
+                search(map, TRUE);
+            } else {
+                if (map->mode == KEYBOARD)
+                    organicmaps_history_add(map->engine, map->locale, place.name);
+
+                cancel_query(map);
+                choose(map, &place);
+            }
+        } else if (map->mode != KEYBOARD) {
+            cancel_query(map);
+            map->mode = KEYBOARD;
+            map->search_at = g_get_monotonic_time() + 160000;
+        }
+
+        return;
+    }
+
+    size_t n = strlen(map->query);
+    if (y >= 190 && y < 510 && n + 1 < sizeof map->query) {
+        map->query[n] = keys[(y - 190) / 80 * 10 + x / 80];
+        map->query[n + 1] = 0;
+    } else if (y >= 520 && y < 588) {
+        if (x >= 4 && x < 4 + SEARCH_SPACE_WIDTH) {
+            if (n && n + 1 < sizeof map->query)
+                g_strlcat(map->query, " ", sizeof map->query);
+        } else if (x >= SEARCH_BACKSPACE_X && x < SEARCH_SUBMIT_X - 12) {
+            if (n)
+                *g_utf8_find_prev_char(map->query, map->query + n) = 0;
+        } else if (x >= SEARCH_SUBMIT_X && x < 796) {
+            search(map, TRUE);
+            return;
+        } else {
+            return;
+        }
+    } else {
+        return;
+    }
+
+    /* Wait a bit between keystrokes before starting another search. */
+    cancel_query(map);
+    if (map->query[0])
+        map->search_at = g_get_monotonic_time() + 160000;
+}
+
+static void
+recenter(Map *map)
+{
+    if (!map->located)
+        return;
+
+    if (map->mode == GUIDANCE) {
+        if (!map->centered && organicmaps_center(map->engine, map->fix.position, 16, TRUE)) {
+            map->overview = FALSE;
+            map->centered = organicmaps_tracking(map->engine, TRUE);
+        }
+    } else if (organicmaps_center(map->engine, map->fix.position, 16, TRUE)) {
+        map->centered = TRUE;
+    }
+
+    map->revision++;
+}
+
+static double
+mercator_y(double latitude)
+{
+    return asinh(tan(CLAMP(latitude, -85.05112878, 85.05112878) * G_PI / 180.0)) * 180.0 / G_PI;
+}
+
+static void
+route_overview(Map *map, int width)
+{
+    if (map->overview && map->located) {
+        recenter(map);
+        return;
+    }
+
+    OrganicMapsRoute route;
+    if (!organicmaps_route_status(map->engine, &route) || !route.ready || !route.points)
+        return;
+
+    /* Sample the route in Mercator coordinates to bound the work on long routes. */
+    size_t samples = MIN(route.points, OVERVIEW_SAMPLES);
+    double min_x = 0, max_x = 0, min_y = 0, max_y = 0, previous = 0;
+
+    for (size_t i = 0; i < samples; i++) {
+        size_t index = samples == 1 ? 0 : (size_t)((double)i * (route.points - 1) / (samples - 1));
+        OrganicMapsCoordinate point;
+        if (!organicmaps_route_point(map->engine, index, &point))
+            return;
+
+        double x = point.longitude;
+        double y = mercator_y(point.latitude);
+        if (i) {
+            /* Unwrap longitude so routes crossing the date line remain contiguous. */
+            x = previous + remainder(x - previous, 360.0);
+            min_x = MIN(min_x, x);
+            max_x = MAX(max_x, x);
+            min_y = MIN(min_y, y);
+            max_y = MAX(max_y, y);
+        } else {
+            min_x = max_x = x;
+            min_y = max_y = y;
+        }
+
+        previous = x;
+    }
+
+    /* Fit the padded diagonal into the area left by the navigation controls. */
+    double span = MAX(0.00001, 1.1 * hypot(max_x - min_x, max_y - min_y));
+    double available = MAX(1, MIN(width - 2 * (CONTROL_WIDTH + MAP_MARGIN + ROW_GAP),
+                                  DASHBOARD_HEIGHT - 2 * (NAV_BANNER_HEIGHT + NAV_LANES_HEIGHT + MAP_MARGIN)));
+    double scale = log2(360.0 * available / (512.0 * span));
+
+    OrganicMapsCamera camera;
+    OrganicMapsCoordinate a, b;
+    OrganicMapsPoint left = {
+        SHELL_WIDTH / 2 - 100,
+        DASHBOARD_HEIGHT / 2
+    };
+
+    OrganicMapsPoint right = {
+        SHELL_WIDTH / 2 + 100,
+        DASHBOARD_HEIGHT / 2
+    };
+
+    if (organicmaps_camera(map->engine, &camera) &&
+        organicmaps_coordinate(map->engine, left, &a) &&
+        organicmaps_coordinate(map->engine, right, &b)) {
+        double distance = hypot(remainder(b.longitude - a.longitude, 360.0),
+                                mercator_y(b.latitude) - mercator_y(a.latitude));
+        if (distance > 0 && isfinite(distance))
+            scale = camera.zoom + log2(distance * available / (200.0 * span));
+    }
+
+    OrganicMapsCoordinate center = {
+        atan(sinh((min_y + max_y) * G_PI / 360.0)) * 180.0 / G_PI,
+        remainder((min_x + max_x) / 2, 360.0)
+    };
+
+    int zoom_level = (int)CLAMP(floor(scale), 1, 20);
+    if (organicmaps_center(map->engine, center, zoom_level, TRUE)) {
+        map->centered = FALSE;
+        map->overview = TRUE;
+        map->revision++;
+    }
+}
+
+static void
+zoom(Map *map, double factor, gboolean animate)
+{
+    if (map->mode == GUIDANCE && map->centered &&
+        organicmaps_tracking(map->engine, FALSE)) {
+        map->centered = FALSE;
+        map->revision++;
+    }
+
+    if (organicmaps_zoom(map->engine, factor, animate) && map->overview) {
+        map->overview = FALSE;
+        map->revision++;
+    }
+}
+
+static gboolean
+panel(Map *map, int x, int y, int width)
+{
+    PanelLayout layout = panel_layout(map, width);
+    if (!contains(layout.body, x, y))
+        return FALSE;
+
+    gboolean action = contains(layout.action, x, y);
+    if (contains(layout.close, x, y) || (map->mode == GUIDANCE && action)) {
+        organicmaps_stop(map->engine);
+        organicmaps_marker(map->engine, NULL);
+        map->mode = BROWSE;
+        map->status[0] = 0;
+        map->manual = FALSE;
+        map->destination = (OrganicMapsPlace) { 0 };
+        map->overview = FALSE;
+        return TRUE;
+    }
+
+    if (!action || map->mode == BUILDING)
+        return TRUE;
+
+    if (map->mode == PIN) {
+        if (map->located)
+            plan(map, map->fix.position, FALSE);
+        else
+            begin_query(map, TRUE);
+    } else if (map->mode == PREVIEW && (map->manual || !map->located)) {
+        /* A preview from a manually chosen start cannot be followed as live guidance. */
+        organicmaps_stop(map->engine);
+        map->manual = FALSE;
+        begin_query(map, TRUE);
+    } else if (map->mode == PREVIEW) {
+        if (organicmaps_follow(map->engine)) {
+            map->overview = FALSE;
+            map->mode = GUIDANCE;
+            map->centered = TRUE;
+            navigation_update(&map->nav, map->engine, FALSE);
+            map->status[0] = 0;
+        } else {
+            g_strlcpy(map->status, "Could not start guidance", sizeof map->status);
+        }
+    }
+
+    return TRUE;
+}
+
+static void
+tap(Map *map, int x, int y, int width)
+{
+    if (map->nav.open) {
+        navigation_tap(&map->nav, map->engine, x - (width - 800) / 2, y);
+        return;
+    }
+
+    if (map->sheet) {
+        sheet_tap(map, x - (width - 800) / 2, y);
+        return;
+    }
+
+    if (map->mode >= KEYBOARD && map->mode <= PLACES) {
+        keyboard(map, x, y, width);
+        return;
+    }
+
+    cairo_rectangle_int_t credit = credit_rect(map, width);
+    if (contains(credit, x, y)) {
+        open_credit(x >= credit.x + CREDIT_SPLIT);
+        return;
+    }
+
+    if (map->mode == PREVIEW && y < 105 && x >= 260 && x < 570) {
+        unsigned next = map->variant + 1;
+        if (organicmaps_alternative(map->engine, next)) {
+            map->variant = next;
+        } else if (map->variant && organicmaps_alternative(map->engine, 0)) {
+            map->variant = 0;
+        } else {
+            map->no_alternative = TRUE;
+            return;
+        }
+
+        map->no_alternative = FALSE;
+        route_changed(map, TRUE);
+        return;
+    }
+
+    if ((map->mode == PREVIEW && y < 105 && x < 260) ||
+        (map->mode == GUIDANCE && !map->nav.rebuilding && navigation_banner_hit(x, y))) {
+        map->nav.open = TRUE;
+        map->nav.offset = 0;
+        navigation_update(&map->nav, map->engine, FALSE);
+        return;
+    }
+
+    if (map->mode == PIN && y >= 20 && y < 88) {
+        if (x >= 20 && x < 20 + PIN_BUTTON_WIDTH) {
+            save_place(map, BOOKMARKS);
+            return;
+        }
+
+        if (x >= 228 && x < 228 + PIN_BUTTON_WIDTH) {
+            save_place(map, FAVOURITES);
+            return;
+        }
+    }
+
+    if (map->mode == GUIDANCE && contains(overview_rect(), x, y)) {
+        route_overview(map, width);
+        return;
+    }
+
+    if (map->mode >= PIN && panel(map, x, y, width))
+        return;
+
+    int control = control_at(x, y);
+    if (control >= 0) {
+        if (control < 2)
+            zoom(map, control == 0 ? 2.0 : 0.5, TRUE);
+        else
+            recenter(map);
+        return;
+    }
+
+    if (speed_visible(map) && contains(speed_rect(width), x, y))
+        return;
+
+    gboolean picking = map->mode == PIN && !map->located;
+    if (map->mode != BROWSE && !picking)
+        return;
+
+    if (!picking && map->coverage[0] && contains(coverage_rect(), x, y)) {
+        OrganicMapsCamera camera;
+        if (organicmaps_camera(map->engine, &camera)) {
+            map->centered = FALSE;
+            organicmaps_center(map->engine, camera.center, 9, TRUE);
+        }
+
+        return;
+    }
+
+    if (!picking && y >= 20 && y < 20 + CONTROL_HEIGHT && x >= 20 && x < 20 + 2 * 88 + CONTROL_WIDTH) {
+        int icon = (x - 20) / 88;
+        if ((x - 20) % 88 >= CONTROL_WIDTH)
+            return;
+
+        if (!icon) {
+            begin_query(map, FALSE);
+        } else {
+            map->sheet = TRUE;
+            map->tab = icon == 1 ? HISTORY : OPTIONS;
+            if (map->tab == HISTORY) {
+                map->offset = 0;
+                load_sheet(map);
+            }
+        }
+
+        return;
+    }
+
+    OrganicMapsPlace place = { 0 };
+    /* The split screen map is a centered crop of the full width engine frame. */
+    OrganicMapsPoint pixel = {
+        x + (SHELL_WIDTH - width) / 2,
+        y
+    };
+
+    if (organicmaps_coordinate(map->engine, pixel, &place.position)) {
+        if (picking) {
+            plan(map, place.position, TRUE);
+        } else {
+            organicmaps_address(map->engine, place.position, place.address, sizeof place.address);
+            g_snprintf(place.name, sizeof place.name, "%.5f, %.5f",
+                       place.position.latitude, place.position.longitude);
+            pin(map, &place);
+        }
+    }
+}
+
+static gboolean
+can_move(const Map *map)
+{
+    return !map->sheet && !map->nav.open &&
+           (map->mode == BROWSE || map->mode >= PIN);
+}
+
+static gboolean
+pan_start(const Map *map, int x, int y, int width)
+{
+    if (!can_move(map) || control_at(x, y) >= 0 ||
+        (map->mode == GUIDANCE && contains(overview_rect(), x, y)))
+        return FALSE;
+
+    if (map->mode >= PIN && contains(panel_layout(map, width).body, x, y))
+        return FALSE;
+
+    if (contains(credit_rect(map, width), x, y) ||
+        (speed_visible(map) && contains(speed_rect(width), x, y)))
+        return FALSE;
+
+    if (map->mode == BROWSE) {
+        if (y >= 12 && y < 100 && x >= 12 && x < 276)
+            return FALSE;
+        if (map->coverage[0] &&
+            contains(coverage_rect(), x, y))
+            return FALSE;
+    } else if (map->mode == PIN && y < 100 && x < 424) {
+        return FALSE;
+    } else if (map->mode == PREVIEW && y < 105 && x < 570) {
+        return FALSE;
+    } else if (map->mode == GUIDANCE) {
+        if (navigation_banner_hit(x, y) ||
+            navigation_lanes_hit(&map->nav, x, y))
+            return FALSE;
+        if (map->camera.visible && map->located &&
+            contains((cairo_rectangle_int_t) {
+                20,
+                navigation_warning_y(&map->nav),
+                370,
+                68
+            }, x, y))
+            return FALSE;
+        if (map->located && !map->nav.rebuilding && map->nav.guide.speed_limit_mps > 0 &&
+            contains(limit_rect(width), x, y))
+            return FALSE;
+    }
+
+    return y < DASHBOARD_HEIGHT;
+}
+
+static void
+input(Map *map, const MapTouch *event)
+{
+    if (map->overlay_at) {
+        map->pressed = FALSE;
+        return;
+    }
+
+    if (event->scale > 0) {
+        map->pressed = FALSE;
+        if (can_move(map))
+            zoom(map, event->scale, FALSE);
+        return;
+    }
+
+    int x = event->x, y = event->y;
+
+    if (event->action == HEADUNIT_TOUCH_DOWN) {
+        map->pressed = TRUE;
+        map->dragged = FALSE;
+        map->pan_allowed = pan_start(map, x, y, event->width);
+        map->start_x = map->last_x = x;
+        map->start_y = map->last_y = y;
+        return;
+    }
+
+    if (!map->pressed)
+        return;
+
+    /* Allow small finger movements without turning a tap into a pan. */
+    if (ABS(x - map->start_x) > 10 || ABS(y - map->start_y) > 10)
+        map->dragged = TRUE;
+
+    if (event->action == HEADUNIT_TOUCH_UP) {
+        map->pressed = FALSE;
+        if (!map->dragged && x >= 0 && x < event->width && y >= 0 && y < DASHBOARD_HEIGHT) {
+            tap(map, x, y, event->width);
+            map->revision++;
+        }
+    } else if (map->pan_allowed && map->dragged && can_move(map) &&
+               x >= 0 && y >= 0 && x < event->width && y < DASHBOARD_HEIGHT) {
+        /* Pan the viewport opposite to the finger movement. */
+        if (organicmaps_pan(map->engine, map->last_x - x, map->last_y - y)) {
+            if (map->centered || map->overview) {
+                map->centered = FALSE;
+                map->overview = FALSE;
+                map->revision++;
+            }
+        }
+
+        map->last_x = x;
+        map->last_y = y;
+    }
+}
+
+static int
+overlay_kind(const Map *map)
+{
+    if (map->nav.open)
+        return 1;
+    if (map->sheet)
+        return 2 + map->tab;
+    if (map->mode == KEYBOARD)
+        return 6;
+    if (map->mode == PLACES)
+        return 7;
+
+    return 0;
+}
+
+static void
+overlay_update(Map *map, gint64 now, gboolean visible)
+{
+    int kind = overlay_kind(map);
+
+    if (kind != map->overlay_kind) {
+        /* Keep the old overlay available until its exit animation has finished. */
+        g_clear_pointer(&map->overlay_previous, g_free);
+        map->overlay_previous = map->overlay_snapshot;
+        map->overlay_snapshot = NULL;
+        map->overlay_kind = kind;
+        map->overlay_at = now;
+        map->overlay_progress = 0;
+        map->pressed = FALSE;
+        map->revision++;
+    }
+
+    if (map->overlay_at) {
+        double progress = visible ? CLAMP((double)(now - map->overlay_at) / OVERLAY_DURATION, 0.0, 1.0) : 1;
+        /* Each animation step invalidates the cached Cairo page. */
+        if (progress != map->overlay_progress) {
+            map->overlay_progress = progress;
+            map->revision++;
+        }
+
+        if (progress >= 1) {
+            map->overlay_at = 0;
+            g_clear_pointer(&map->overlay_previous, g_free);
+        }
+    }
+
+    if (kind && (!map->overlay_snapshot || map->overlay_revision != map->revision)) {
+        if (!map->overlay_snapshot)
+            map->overlay_snapshot = g_new(Map, 1);
+        *map->overlay_snapshot = *map;
+        map->overlay_revision = map->revision;
+    }
+}
+
+Map *
+map_new(void)
+{
+    Map *map = g_new0(Map, 1);
+    map->input = g_async_queue_new_full(g_free);
+    map->centered = TRUE;
+
+    return map;
+}
+
+void
+map_touch(Map *map, headunit_touch_action action, int x, int y, int width)
+{
+    MapTouch *event = g_new(MapTouch, 1);
+    *event = (MapTouch) {
+        action,
+        x,
+        y,
+        width,
+        0
+    };
+
+    g_async_queue_push(map->input, event);
+}
+
+void
+map_pinch(Map *map, double scale)
+{
+    MapTouch *event = g_new0(MapTouch, 1);
+    event->scale = scale;
+    g_async_queue_push(map->input, event);
+}
+
+gboolean
+map_navigating(const Map *map)
+{
+    return map->mode == GUIDANCE;
+}
+
+guint64
+map_update(Map *map, const LocationInfo *info, gboolean visible, gboolean light, gboolean clock_12h)
+{
+    if (!map->started && (visible || info->status == LOCATION_READY))
+        start(map, light);
+
+    if (map->engine) {
+        if (visible && map->fresh)
+            read_frame(map);
+
+        if (map->light != light) {
+            map->light = light;
+            organicmaps_style(map->engine, !light, FALSE, TRUE);
+        }
+
+        location(map, info);
+        gint64 now = g_get_monotonic_time();
+        if (map->mode == KEYBOARD && map->search_at && now >= map->search_at)
+            search(map, FALSE);
+
+        if (visible && map->coverage_at && now >= map->coverage_at) {
+            map->coverage_at = 0;
+            map->coverage[0] = 0;
+            OrganicMapsCamera camera;
+            OrganicMapsRegion area;
+            if (organicmaps_camera(map->engine, &camera) && camera.zoom > 9 &&
+                organicmaps_region_at(map->engine, camera.center, &area)) {
+                const char *name = area.name[0] ? area.name : area.id;
+                if (area.status == OM_ABSENT)
+                    g_snprintf(map->coverage, sizeof map->coverage, "Missing map: %s", name);
+                else if (area.status == OM_FAILED)
+                    g_snprintf(map->coverage, sizeof map->coverage, "Download failed: %s", name);
+                else if (area.status == OM_DOWNLOADING || area.status == OM_QUEUED || area.status == OM_APPLYING)
+                    g_snprintf(map->coverage, sizeof map->coverage, "Downloading: %s", name);
+            }
+
+            map->revision++;
+        }
+    }
+
+    MapTouch *event;
+    while ((event = g_async_queue_try_pop(map->input))) {
+        if (visible && map->engine && map->serial)
+            input(map, event);
+        g_free(event);
+    }
+
+    if (!visible)
+        map->pressed = FALSE;
+
+    if (map->mode == GUIDANCE || map->mode == PREVIEW) {
+        /* Track arrival time by the displayed minute instead of updating it every frame. */
+        gint64 minute = (g_get_real_time() / G_TIME_SPAN_SECOND + map->nav.guide.seconds) / 60;
+        if (map->arrival_minute != minute || map->clock_12h != clock_12h) {
+            map->arrival_minute = minute;
+            map->clock_12h = clock_12h;
+            map->revision++;
+        }
+    }
+
+    overlay_update(map, g_get_monotonic_time(), visible);
+
+    return map->revision;
+}
+
+void
+map_suspend(Map *map)
+{
+    g_clear_pointer(&map->engine, organicmaps_destroy);
+    g_clear_pointer(&map->region_attempts, g_hash_table_unref);
+    g_clear_pointer(&map->frame, cairo_surface_destroy);
+    g_clear_pointer(&map->overlay_snapshot, g_free);
+    g_clear_pointer(&map->overlay_previous, g_free);
+
+    MapTouch *event;
+    while ((event = g_async_queue_try_pop(map->input)))
+        g_free(event);
+
+    *map = (Map) {
+        .input = map->input,
+        .centered = TRUE,
+        .revision = map->revision + 1
+    };
+}
+
+void
+map_free(Map *map)
+{
+    map_suspend(map);
+    g_async_queue_unref(map->input);
+    g_free(map);
+}
+
+static void
+label(cairo_t *cr, int x, int y, int width, int size, unsigned color, const char *value)
+{
+    if (width <= 0)
+        return;
+
+    cairo_save(cr);
+    cairo_rectangle(cr, x, y - size - 2, width, size + 12);
+    cairo_clip(cr);
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL,
+                           size >= 25 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, size);
+
+    cairo_text_extents_t ext;
+    cairo_text_extents(cr, value, &ext);
+    g_autofree char *shortened = NULL;
+    if (ext.x_advance > width || ext.x_bearing + ext.width > width) {
+        size_t length = strlen(value);
+        shortened = g_malloc(length + 4);
+        memcpy(shortened, value, length + 1);
+        char *end = shortened + length;
+        while (end > shortened) {
+            end = g_utf8_find_prev_char(shortened, end);
+            if (!end)
+                break;
+
+            memcpy(end, "...", 4);
+            cairo_text_extents(cr, shortened, &ext);
+            if (ext.x_advance <= width && ext.x_bearing + ext.width <= width)
+                break;
+        }
+
+        value = shortened;
+    }
+
+    text(cr, x, y, size, color, value, size >= 25);
+    cairo_restore(cr);
+}
+
+static void
+button(cairo_t *cr, int x, int y, int width, const char *title, unsigned bg, unsigned fg)
+{
+    rounded_rect(cr, x, y, width, 68, 30, bg);
+    cairo_save(cr);
+    cairo_rectangle(cr, x + 8, y, width - 16, 68);
+    cairo_clip(cr);
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 25);
+    cairo_text_extents_t ext;
+    cairo_text_extents(cr, title, &ext);
+    double size = ext.width > width - 16 ? MAX(14.0, 25.0 * (width - 16) / ext.width) : 25.0;
+    center_text(cr, x + width / 2.0, y + 34, size, fg, title);
+    cairo_restore(cr);
+}
+
+static void
+map_symbol(cairo_t *cr, int x, int y, int icon, unsigned bg, unsigned fg)
+{
+    cairo_save(cr);
+    cairo_translate(cr, x, y);
+    cairo_new_path(cr);
+    cairo_set_line_width(cr, 4);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    set_color(cr, fg);
+    if (icon == ICON_SEARCH) {
+        cairo_arc(cr, -4, -4, 12, 0, 2 * G_PI);
+        cairo_move_to(cr, 5, 5);
+        cairo_line_to(cr, 16, 16);
+    } else if (icon == ICON_ZOOM_OUT || icon == ICON_OVERVIEW) {
+        for (int dx = -1; dx <= 1; dx += 2) {
+            for (int dy = -1; dy <= 1; dy += 2) {
+                cairo_move_to(cr, dx * 7, dy * 17);
+                cairo_line_to(cr, dx * 17, dy * 17);
+                cairo_line_to(cr, dx * 17, dy * 7);
+            }
+        }
+
+        if (icon == ICON_ZOOM_OUT) {
+            cairo_move_to(cr, -7, 0);
+            cairo_line_to(cr, 7, 0);
+        } else {
+            cairo_move_to(cr, -8, 8);
+            cairo_line_to(cr, -8, 0);
+            cairo_line_to(cr, 8, 0);
+            cairo_line_to(cr, 8, -8);
+        }
+    } else if (icon == ICON_BOOKMARK) {
+        cairo_move_to(cr, -12, -16);
+        cairo_line_to(cr, 12, -16);
+        cairo_line_to(cr, 12, 16);
+        cairo_line_to(cr, 0, 8);
+        cairo_line_to(cr, -12, 16);
+        cairo_close_path(cr);
+    } else if (icon == ICON_SETTINGS) {
+        for (int i = -1; i <= 1; i++) {
+            int cx = i ? -6 : 7;
+            cairo_move_to(cr, -16, i * 12);
+            cairo_line_to(cr, 16, i * 12);
+            cairo_stroke(cr);
+            cairo_arc(cr, cx, i * 12, 5, 0, 2 * G_PI);
+            cairo_fill(cr);
+        }
+    } else if (icon == ICON_PLUS || icon == ICON_MINUS) {
+        cairo_move_to(cr, -15, 0);
+        cairo_line_to(cr, 15, 0);
+        if (icon == ICON_PLUS) {
+            cairo_move_to(cr, 0, -15);
+            cairo_line_to(cr, 0, 15);
+        }
+    } else if (icon == ICON_LOCATION) {
+        cairo_arc(cr, 0, 0, 14, 0, 2 * G_PI);
+        cairo_stroke(cr);
+        cairo_arc(cr, 0, 0, 6, 0, 2 * G_PI);
+        cairo_fill(cr);
+    } else if (icon == ICON_ROUTE) {
+        cairo_arc(cr, -11, 11, 4, 0, 2 * G_PI);
+        cairo_stroke(cr);
+        cairo_move_to(cr, -11, 6);
+        cairo_line_to(cr, -11, 0);
+        cairo_curve_to(cr, -11, -5, -7, -5, 0, -5);
+        cairo_line_to(cr, 9, -5);
+        cairo_stroke(cr);
+        cairo_arc(cr, 12, -10, 5, 0, 2 * G_PI);
+    } else if (icon == ICON_START) {
+        cairo_move_to(cr, -10, -13);
+        cairo_line_to(cr, 13, 0);
+        cairo_line_to(cr, -10, 13);
+        cairo_close_path(cr);
+        cairo_fill(cr);
+    } else if (icon == ICON_STOP) {
+        rounded_rect(cr, -11, -11, 22, 22, 3, fg);
+    } else if (icon == ICON_CLOSE) {
+        cairo_move_to(cr, -10, -10);
+        cairo_line_to(cr, 10, 10);
+        cairo_move_to(cr, -10, 10);
+        cairo_line_to(cr, 10, -10);
+    } else if (icon == ICON_POINT) {
+        cairo_move_to(cr, 0, 14);
+        cairo_curve_to(cr, -5, 8, -13, 1, -13, -5);
+        cairo_curve_to(cr, -13, -20, 13, -20, 13, -5);
+        cairo_curve_to(cr, 13, 1, 5, 8, 0, 14);
+        cairo_close_path(cr);
+        cairo_stroke(cr);
+        cairo_arc(cr, 0, -6, 4, 0, 2 * G_PI);
+        cairo_fill(cr);
+    } else if (icon == ICON_WAIT) {
+        for (int i = -1; i <= 1; i++) {
+            cairo_arc(cr, i * 10, 0, 2.5, 0, 2 * G_PI);
+            cairo_fill(cr);
+        }
+    } else if (icon == ICON_BACKSPACE) {
+        cairo_move_to(cr, -7, -13);
+        cairo_line_to(cr, 17, -13);
+        cairo_line_to(cr, 17, 13);
+        cairo_line_to(cr, -7, 13);
+        cairo_line_to(cr, -20, 0);
+        cairo_close_path(cr);
+        cairo_move_to(cr, -1, -6);
+        cairo_line_to(cr, 11, 6);
+        cairo_move_to(cr, -1, 6);
+        cairo_line_to(cr, 11, -6);
+    } else if (icon == ICON_NO_LOCATION) {
+        cairo_arc(cr, 0, 0, 12, 0, 2 * G_PI);
+        for (int i = 0; i < 4; i++) {
+            cairo_move_to(cr, 0, 12);
+            cairo_line_to(cr, 0, 18);
+            cairo_rotate(cr, G_PI_2);
+        }
+        cairo_stroke(cr);
+        cairo_move_to(cr, -16, -16);
+        cairo_line_to(cr, 16, 16);
+        set_color(cr, bg);
+        cairo_set_line_width(cr, 9);
+        cairo_stroke_preserve(cr);
+        set_color(cr, fg);
+        cairo_set_line_width(cr, 4);
+    }
+
+    cairo_stroke(cr);
+    cairo_restore(cr);
+}
+
+static void
+symbol_button(cairo_t *cr, cairo_rectangle_int_t rect, int icon, unsigned bg, unsigned fg)
+{
+    rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, MIN(rect.height, rect.width) / 2.0, bg);
+    map_symbol(cr, rect.x + rect.width / 2, rect.y + rect.height / 2, icon, bg, fg);
+}
+
+static void
+draw_sheet(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
+           unsigned fg, unsigned dim, unsigned accent)
+{
+    int left = (width - 800) / 2;
+    rounded_rect(cr, left - 14, 12, 828, 604, 34, card);
+    if (map->tab == OPTIONS) {
+        text(cr, left + 12, 76, 30, fg, "Options", TRUE);
+    } else {
+        for (int i = 0; i < OPTIONS; i++) {
+            int x = left + i * SHEET_TAB_WIDTH;
+            rounded_rect(cr, x, 32, SHEET_TAB_WIDTH - 8, 68, 24, map->tab == i ? accent : bg);
+            center_text(cr, x + (SHEET_TAB_WIDTH - 8) / 2, 66, 22, map->tab == i ? card : fg, tabs[i]);
+        }
+    }
+
+    symbol_button(cr, (cairo_rectangle_int_t) {
+        left + 720,
+        32,
+        80,
+        68
+    }, ICON_CLOSE, bg, fg);
+
+    if (map->tab == OPTIONS) {
+        button(cr, left, OPTION_ZOOM_Y, 800, map->prefs.auto_zoom ? "Automatic zoom on" : "Automatic zoom off", bg, fg);
+        button(cr, left, OPTION_CAMERA_Y, 800, map->prefs.speed_mode == OM_SPEED_NEVER ?
+               "Camera warnings off" : map->prefs.speed_mode == OM_SPEED_AUTO ?
+               "Camera warnings automatic" : "Camera warnings on", bg, fg);
+        button(cr, left, OPTION_UNITS_Y, 800, map->prefs.units == OM_IMPERIAL ?
+               "Units: Imperial (mph, mi)" : "Units: Metric (km/h, km)", bg, fg);
+        text(cr, left + 8, OPTION_AVOID_Y - 18, 24, fg, "Avoid on new routes", TRUE);
+        for (int i = 0; i < 4; i++) {
+            gboolean active = map->avoid & exclusions[i];
+            button(cr, left + i * 200, OPTION_AVOID_Y, 194, roads[i], active ? accent : bg, active ? card : fg);
+        }
+
+        text(cr, left + 8, OPTION_CREDITS_Y - 15, 24, fg, "Credits", TRUE);
+        rounded_rect(cr, left, OPTION_CREDITS_Y, 394, 50, 20, bg);
+        rounded_rect(cr, left + 406, OPTION_CREDITS_Y, 394, 50, 20, bg);
+        center_text(cr, left + 197, OPTION_CREDITS_Y + 25, 20, fg, "Map data © OpenStreetMap");
+        center_text(cr, left + 603, OPTION_CREDITS_Y + 25, 20, fg, "Organic Maps");
+        return;
+    }
+
+    if (!map->rows)
+        center_text(cr, width / 2, 305, 26, dim, "No entries");
+
+    for (int i = 0; i < map->rows; i++) {
+        int y = 120 + i * 96;
+        rounded_rect(cr, left, y, 800, 86, 24, bg);
+        label(cr, left + 24, y + 52, map->tab == HISTORY ? 752 : 660, 25, fg, map->items[i].name);
+        if (map->tab != HISTORY)
+            symbol_button(cr, (cairo_rectangle_int_t) {
+                left + 704,
+                y + 9,
+                86,
+                68
+            }, ICON_CLOSE, card, fg);
+    }
+
+    if (map->offset)
+        button(cr, left, 520, 200, "Previous", bg, fg);
+    if (map->total && map->tab == HISTORY)
+        button(cr, left + 240, 520, 320, "Clear history", bg, fg);
+    if (map->offset + ROWS < map->total)
+        button(cr, left + 600, 520, 200, "Next", bg, fg);
+}
+
+static void
+draw_search(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
+            unsigned fg, unsigned dim, unsigned accent)
+{
+    int left = (width - 800) / 2;
+    rounded_rect(cr, left - 14, 12, 828, 604, 34, card);
+    rounded_rect(cr, left, 28, 702, 78, 32, bg);
+    glong length = g_utf8_strlen(map->query, -1);
+    const char *input = length > 27 ? g_utf8_offset_to_pointer(map->query, length - 27) : map->query;
+    const char *hint = map->choosing_start ? "Search for a starting point" : "Search for a destination";
+    label(cr, left + 24, 78, 650, 27, length ? fg : dim, length ? input : hint);
+    symbol_button(cr, (cairo_rectangle_int_t) {
+        left + 716,
+        32,
+        80,
+        68
+    }, ICON_CLOSE, bg, fg);
+
+    if (map->mode == KEYBOARD) {
+        for (int i = 0; i < MIN(map->count, 3); i++) {
+            int x = left + i * 268;
+            rounded_rect(cr, x + 2, 115, 258, 64, 20, bg);
+            label(cr, x + 16, 154, 228, 21, i < map->suggestions ? accent : fg, map->places[i].name);
+        }
+
+        if (!map->count) {
+            const char *line = map->choosing_start ? "From" : "Where to?";
+            if (map->query[0])
+                line = map->searching || map->search_at ? "Searching..." :
+                       map->failed ? "Search unavailable" : "No suggestions";
+            center_text(cr, width / 2, 155, 22, dim, line);
+        }
+
+        for (int i = 0; i < 40; i++) {
+            char key[] = { keys[i], 0 };
+            button(cr, left + (i % 10) * 80 + 4, 196 + i / 10 * 80, 72, key, bg, fg);
+        }
+
+        button(cr, left + 4, 520, SEARCH_SPACE_WIDTH, "Space", bg, fg);
+        symbol_button(cr, (cairo_rectangle_int_t) {
+            left + SEARCH_BACKSPACE_X,
+            520,
+            104,
+            68
+        }, ICON_BACKSPACE, bg, fg);
+
+        symbol_button(cr, (cairo_rectangle_int_t) {
+            left + SEARCH_SUBMIT_X,
+            520,
+            112,
+            68
+        }, ICON_SEARCH, accent, card);
+
+        return;
+    }
+
+    if (!map->count) {
+        const char *line = map->searching ? "Searching..." : map->failed ?
+                           "Search unavailable" : "No matching places";
+        center_text(cr, width / 2, 260, 30, fg, line);
+        if (!map->searching) {
+            center_text(cr, width / 2, 318, 22, dim, map->no_regions ?
+                        "No regional maps installed. Street search needs local map data." :
+                        "Check the spelling and that the regional map is installed.");
+            center_text(cr, width / 2, 380, 22, accent, "Tap to edit the search");
+        }
+    }
+
+    for (int i = 0; i < map->count; i++) {
+        int y = 120 + i * 94;
+        const OrganicMapsPlace *place = &map->places[i];
+        rounded_rect(cr, left, y, 800, 86, 22, bg);
+        label(cr, left + 22, y + 35, 756, 25, fg, place->name);
+        label(cr, left + 22, y + 66, 756, 20, dim, place->address);
+    }
+}
+
+static void
+draw_panel(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
+           unsigned fg, unsigned dim, unsigned accent)
+{
+    const OrganicMapsGuidance *guide = &map->nav.guide;
+    const char *title = map->destination.name;
+    const char *subtitle = map->status[0] ? map->status : map->destination.address;
+    int icon = ICON_ROUTE;
+    char detail[160], distance[32];
+
+    if (map->mode == PIN && !map->located) {
+        icon = ICON_POINT;
+        if (!map->status[0])
+            subtitle = "Search for a start or tap it on the map";
+    } else if (map->mode == PREVIEW || map->mode == GUIDANCE) {
+        icon = map->mode == GUIDANCE ? ICON_STOP : map->manual || !map->located ? ICON_POINT : ICON_START;
+        if (!map->status[0]) {
+            if (guide->seconds > 0) {
+                navigation_distance(distance, sizeof distance, guide->remaining_m, map->prefs.units);
+                g_autoptr(GDateTime) arrival = g_date_time_new_from_unix_local(map->arrival_minute * 60);
+                int minutes = g_date_time_get_hour(arrival) * 60 + g_date_time_get_minute(arrival);
+                g_autofree char *clock = format_clock(minutes, map->clock_12h);
+                g_snprintf(detail, sizeof detail, "%s · %d min · ETA %s",
+                           distance, (guide->seconds + 59) / 60, clock);
+                subtitle = detail;
+            } else {
+                subtitle = "Route ready";
+            }
+        }
+    } else if (map->mode == BUILDING) {
+        icon = ICON_WAIT;
+    }
+
+    PanelLayout layout = panel_layout(map, width);
+    cairo_rectangle_int_t rect = layout.body;
+    rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 27, card);
+    int tx = rect.x + 18;
+    int text_width = layout.action.x - PANEL_INSET - tx;
+
+    if (map->mode == GUIDANCE) {
+        cairo_save(cr);
+        cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, 23);
+        cairo_text_extents_t ext;
+        cairo_text_extents(cr, subtitle, &ext);
+        double size = ext.width > text_width ? MAX(16.0, 23.0 * text_width / ext.width) : 23.0;
+        cairo_rectangle(cr, tx, rect.y, text_width, rect.height);
+        cairo_clip(cr);
+        center_text(cr, tx + text_width / 2.0, rect.y + rect.height / 2.0, size, fg, subtitle);
+        cairo_restore(cr);
+    } else {
+        label(cr, tx, rect.y + 27, text_width, 23, fg, title);
+        label(cr, tx, rect.y + 51, text_width, 19, dim, subtitle);
+    }
+
+    if (map->mode == GUIDANCE) {
+        symbol_button(cr, layout.action, icon, 0xba3546, 0xffffff);
+    } else {
+        gboolean enabled = map->mode != BUILDING;
+        symbol_button(cr, layout.action, icon, enabled ? accent : bg, enabled ? card : dim);
+        symbol_button(cr, layout.close, ICON_CLOSE, bg, fg);
+    }
+}
+
+static void
+draw_credit(cairo_t *cr, const Map *map, int width, unsigned card, unsigned dim)
+{
+    cairo_rectangle_int_t rect = credit_rect(map, width);
+    rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 12, card);
+    center_text(cr, rect.x + CREDIT_SPLIT / 2.0, rect.y + rect.height / 2.0,
+                14, dim, "Map data © OpenStreetMap");
+    center_text(cr, rect.x + CREDIT_SPLIT + (rect.width - CREDIT_SPLIT) / 2.0,
+                rect.y + rect.height / 2.0, 14, dim, "and Organic Maps");
+}
+
+static void
+draw_controls(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
+              unsigned fg, unsigned dim, unsigned accent)
+{
+    cairo_rectangle_int_t speed = speed_rect(width);
+
+    if (map->mode < PIN) {
+        for (int i = 0; i < 3; i++)
+            symbol_button(cr, (cairo_rectangle_int_t) {
+                20 + 88 * i,
+                20,
+                CONTROL_WIDTH,
+                CONTROL_HEIGHT
+            }, i, card, fg);
+
+        if (map->coverage[0]) {
+            cairo_rectangle_int_t rect = coverage_rect();
+            rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 24, card);
+            label(cr, rect.x + 20, rect.y + 39, rect.width - 84, 21, dim, map->coverage);
+            map_symbol(cr, rect.x + rect.width - 34, rect.y + rect.height / 2,
+                       ICON_ZOOM_OUT, card, accent);
+        }
+    } else {
+        if (map->mode == PIN) {
+            button(cr, 20, 20, PIN_BUTTON_WIDTH, "Bookmark", card, fg);
+            button(cr, 228, 20, PIN_BUTTON_WIDTH, "Favourite", card, fg);
+        }
+
+        draw_panel(cr, map, width, card, bg, fg, dim, accent);
+
+        if (map->mode == PREVIEW) {
+            char variant[48];
+            g_snprintf(variant, sizeof variant, "Route %u · Alternatives", map->variant + 1);
+            button(cr, 20, 20, 230, "Turns", card, fg);
+            button(cr, 266, 20, 304, map->no_alternative ? "No other route" : variant, card, fg);
+        } else if (map->mode == GUIDANCE) {
+            Navigation nav = map->nav;
+            nav.open = FALSE;
+            navigation_draw(cr, &nav, map->prefs.units, width, card, bg, fg, accent);
+            double limit = nav.guide.speed_limit_mps;
+            if (map->located && !nav.rebuilding && limit > 0) {
+                char value[24];
+                cairo_rectangle_int_t rect = limit_rect(width);
+                g_snprintf(value, sizeof value, "%.0f", speed_value(map, limit));
+                rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, rect.width / 2, 0xc62828);
+                rounded_rect(cr, rect.x + 6, rect.y + 6, rect.width - 12, rect.height - 12,
+                             (rect.width - 12) / 2, 0xffffff);
+                center_text(cr, rect.x + rect.width / 2, rect.y + rect.height / 2, 24, 0x131313, value);
+            }
+        }
+    }
+
+    if (speed_visible(map)) {
+        char value[32];
+        g_snprintf(value, sizeof value, "%.0f", speed_value(map, map->fix.speed));
+        rounded_rect(cr, speed.x, speed.y, speed.width, speed.height, 24, card);
+        center_text(cr, speed.x + speed.width / 2, speed.y + speed.height / 2, 30, fg, value);
+    }
+
+    if (map->mode == GUIDANCE && map->camera.visible && map->located) {
+        char warning[64] = "Speed camera ahead";
+        if (map->camera.limit_kmh > 0)
+            g_snprintf(warning, sizeof warning, "Speed camera · %.0f",
+                       speed_value(map, map->camera.limit_kmh / 3.6));
+        button(cr, 20, navigation_warning_y(&map->nav), 370, warning,
+               map->camera.exceeded ? 0xba3546 : 0xffc14a,
+               map->camera.exceeded ? 0xffffff : 0x161616);
+    }
+
+    if (map->mode == GUIDANCE)
+        symbol_button(cr, overview_rect(), ICON_OVERVIEW, card, map->overview ? accent : fg);
+
+    for (int i = 0; i < 3; i++) {
+        int icon = i == 0 ? ICON_PLUS : i == 1 ? ICON_MINUS :
+                   map->located ? ICON_LOCATION : ICON_NO_LOCATION;
+        unsigned color = i < 2 ? fg : !map->located ? dim : map->centered ? accent : fg;
+        symbol_button(cr, control_rect(i), icon, card, color);
+    }
+
+    draw_credit(cr, map, width, card, dim);
+}
+
+static void
+draw_overlay(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
+             unsigned fg, unsigned dim, unsigned accent)
+{
+    if (map->nav.open) {
+        navigation_draw(cr, &map->nav, map->prefs.units, width, card, bg, fg, accent);
+        if (map->manual) {
+            g_autoptr(GDateTime) arrival = g_date_time_new_from_unix_local(map->arrival_minute * 60);
+            int minutes = g_date_time_get_hour(arrival) * 60 + g_date_time_get_minute(arrival);
+            g_autofree char *clock = format_clock(minutes, map->clock_12h);
+            char eta[96];
+            g_snprintf(eta, sizeof eta, "%d min · Arrive %s", (map->nav.guide.seconds + 59) / 60, clock);
+            center_text(cr, width / 2 + 125, 64, 23, accent, eta);
+        }
+    } else if (map->sheet) {
+        draw_sheet(cr, map, width, card, bg, fg, dim, accent);
+    } else if (map->mode >= KEYBOARD && map->mode <= PLACES) {
+        draw_search(cr, map, width, card, bg, fg, dim, accent);
+    }
+}
+
+static void
+blend_overlay(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
+              unsigned fg, unsigned dim, unsigned accent, double opacity, double dy)
+{
+    if (!map || opacity <= 0)
+        return;
+
+    cairo_save(cr);
+    cairo_push_group(cr);
+    cairo_translate(cr, 0, dy);
+    draw_overlay(cr, map, width, card, bg, fg, dim, accent);
+    cairo_pop_group_to_source(cr);
+    cairo_paint_with_alpha(cr, opacity);
+    cairo_restore(cr);
+}
+
+void
+draw_map(cairo_t *cr, const Map *map, gboolean light, unsigned accent,
+         int x, int y, int width, int height)
+{
+    unsigned card = light ? LIGHT_CARD : COLOR_CARD;
+    unsigned bg = light ? LIGHT_BUTTON : COLOR_BUTTON;
+    unsigned fg = light ? LIGHT_TEXT : COLOR_TEXT;
+    unsigned dim = light ? LIGHT_DIM : COLOR_DIM;
+    double left, top, right, bottom;
+
+    cairo_clip_extents(cr, &left, &top, &right, &bottom);
+    if (left >= x + width || right <= x || top >= y + height || bottom <= y)
+        return;
+
+    cairo_save(cr);
+    cairo_translate(cr, x, y);
+    rounded_path(cr, 0, 0, width, height, 32);
+    cairo_clip(cr);
+    if (!map->serial) {
+        set_color(cr, card);
+        cairo_paint(cr);
+        center_text(cr, width / 2, height / 2, 26, dim,
+                    map->failure[0] ? map->failure : "Loading map...");
+        cairo_restore(cr);
+        return;
+    }
+
+    cairo_set_source_surface(cr, map->frame, (width - SHELL_WIDTH) / 2, 0);
+    cairo_paint(cr);
+    draw_controls(cr, map, width, card, bg, fg, dim, accent);
+
+    int current = overlay_kind(map);
+    if (map->overlay_at) {
+        double t = map->overlay_progress;
+        double ease = 1 - pow(1 - t, 3);
+        double shade = map->overlay_previous ? (current ? 1 : 1 - ease) : ease;
+        cairo_set_source_rgba(cr, 0, 0, 0, 0.18 * shade);
+        cairo_paint(cr);
+        blend_overlay(cr, map->overlay_previous, width, card, bg, fg, dim, accent,
+                      1 - ease, 18 * ease);
+        if (current)
+            blend_overlay(cr, map, width, card, bg, fg, dim, accent,
+                          ease, 18 * (1 - ease));
+    } else if (current) {
+        cairo_set_source_rgba(cr, 0, 0, 0, 0.18);
+        cairo_paint(cr);
+        draw_overlay(cr, map, width, card, bg, fg, dim, accent);
+    }
+
+    cairo_restore(cr);
+}

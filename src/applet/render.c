@@ -7,68 +7,6 @@
 #include "settings.h"
 
 static void
-draw_map(cairo_t *cr, const shell_state *state, int x, int y, int w, int h)
-{
-    unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
-    unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
-    unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
-    unsigned accent = state->accent;
-    double left, top, right, bottom;
-    cairo_clip_extents(cr, &left, &top, &right, &bottom);
-    if (left >= x + w || right <= x || top >= y + h || bottom <= y)
-        return;
-
-    int cx = x + w / 2;
-    int cy = y + h / 2;
-
-    cairo_save(cr);
-    rounded_path(cr, x, y, w, h, 32);
-    cairo_clip(cr);
-    set_color(cr, state->light ? 0xdce9ea : 0x172830);
-    cairo_paint(cr);
-    cairo_translate(cr, cx, cy);
-    cairo_rotate(cr, -0.32);
-    rounded_rect(cr, -380, -240, 200, 150, 22, state->light ? 0xb7ddcc : 0x1c3a36);
-    rounded_rect(cr, 100, 64, 270, 210, 22, state->light ? 0xb7ddcc : 0x1c3a36);
-    set_color(cr, state->light ? 0xf5f9fa : 0x2b3c46);
-    cairo_set_line_width(cr, 5);
-
-    for (int i = -800; i <= 800; i += 80) {
-        cairo_move_to(cr, i, -640);
-        cairo_line_to(cr, i, 640);
-        cairo_move_to(cr, -800, i);
-        cairo_line_to(cr, 800, i);
-    }
-
-    cairo_stroke(cr);
-    set_color(cr, state->light ? 0x91cee9 : 0x16455e);
-    cairo_set_line_width(cr, 64);
-    cairo_move_to(cr, 540, -650);
-    cairo_curve_to(cr, 460, 80, -120, -320, -320, 650);
-    cairo_stroke(cr);
-    set_color(cr, state->light ? 0xffffff : 0x465662);
-    cairo_set_line_width(cr, 14);
-    cairo_move_to(cr, -800, -320);
-    cairo_curve_to(cr, -30, -320, -320, 160, 180, 160);
-    cairo_line_to(cr, 800, 160);
-    cairo_move_to(cr, 160, -640);
-    cairo_line_to(cr, 160, 640);
-    cairo_stroke(cr);
-    cairo_restore(cr);
-
-    rounded_rect(cr, cx - 164, cy - 98, 328, 196, 36, card);
-    set_color(cr, accent);
-    cairo_move_to(cr, cx + 24, cy - 70);
-    cairo_line_to(cr, cx + 4, cy - 16);
-    cairo_line_to(cr, cx - 4, cy - 42);
-    cairo_line_to(cr, cx - 30, cy - 50);
-    cairo_close_path(cr);
-    cairo_fill(cr);
-    center_text(cr, cx, cy + 19, 31, fg, "Navigation");
-    center_text(cr, cx, cy + 60, 20, dim, "Map not connected");
-}
-
-static void
 media_label(cairo_t *cr, int x, int y, int size, unsigned color,
             const char *label, gboolean bold)
 {
@@ -668,7 +606,7 @@ render_page(cairo_t *cr, const shell_state *state, const Motion *motion, double 
 {
     switch (state->page) {
     case PAGE_HOME:
-        draw_map(cr, state, state->right_hand ? SIDEBAR_WIDTH - (int)shift : 0,
+        draw_map(cr, state->map, state->light, state->accent, state->right_hand ? SIDEBAR_WIDTH - (int)shift : 0,
                  0, SHELL_WIDTH - SIDEBAR_WIDTH + (int)shift, DASHBOARD_HEIGHT);
         cairo_translate(cr, SIDEBAR_OFFSET(state->right_hand) + (state->right_hand ? -shift : shift), 0);
         draw_sidebar(cr, state, motion, rows);
@@ -685,7 +623,7 @@ render_page(cairo_t *cr, const shell_state *state, const Motion *motion, double 
         draw_power(cr, state);
         break;
     case PAGE_NAVIGATION:
-        draw_map(cr, state, 0, 0, SHELL_WIDTH, DASHBOARD_HEIGHT);
+        draw_map(cr, state->map, state->light, state->accent, 0, 0, SHELL_WIDTH, DASHBOARD_HEIGHT);
         break;
     case PAGE_TELEPHONY:
     case PAGE_CONFIRM:
@@ -791,6 +729,10 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
 
     switch (state->page) {
     case PAGE_HOME:
+        if (state->map_revision != old->map_revision)
+            invalidate(cache->page, surface, state->right_hand ? SIDEBAR_WIDTH : 0, 0,
+                       SHELL_WIDTH - SIDEBAR_WIDTH, DASHBOARD_HEIGHT);
+
         if (moving(cache->last, motion->expand_start, 240))
             invalidate(cache->page, surface, sidebar, 0, SIDEBAR_WIDTH, 634);
         else if (memcmp(&state->call, &old->call, sizeof state->call) ||
@@ -845,6 +787,7 @@ damage_update(Shell *shell, const shell_state *state, cairo_surface_t *surface, 
         page |= bell;
         break;
     case PAGE_NAVIGATION:
+        page |= state->map_revision != old->map_revision;
         break;
     }
 

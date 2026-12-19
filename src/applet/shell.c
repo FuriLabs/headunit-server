@@ -6,6 +6,8 @@
 #include "animation.h"
 #include "settings.h"
 
+#include <math.h>
+
 static const shell_button dock[] = {
     { 24, 644, 68, 60, NULL, ACTION_LAUNCHER },
     { 498, 644, 84, 60, NULL, ACTION_NAVIGATION },
@@ -450,6 +452,7 @@ shell_new(void)
     settings_init(&shell->state);
     shell->state.telephony = telephony_new();
     shell->state.battery = battery_new();
+    shell->state.map = map_new();
     shell->state.calendar = calendar_new();
     shell->state.weather = weather_new();
     shell->state.music = music_new();
@@ -474,6 +477,7 @@ shell_free(Shell *shell)
     settings_free(&shell->state);
     notifications_free(shell->state.notifications);
     telephony_free(shell->state.telephony);
+    map_free(shell->state.map);
     location_free(shell->state.location);
     battery_free(shell->state.battery);
     calendar_free(shell->state.calendar);
@@ -488,6 +492,8 @@ shell_suspend(Shell *shell)
 {
     g_mutex_lock(&shell->lock);
     g_clear_pointer(&shell->state.location, location_free);
+    shell->state.map_touching = FALSE;
+    map_suspend(shell->state.map);
     g_mutex_unlock(&shell->lock);
 }
 
@@ -561,6 +567,21 @@ shell_touch(Shell *shell, headunit_touch_action action, int x, int y)
             state->tracking = FALSE;
             state->pressed = -1;
         }
+
+        g_mutex_unlock(&shell->lock);
+        return;
+    }
+
+    int map_width = state->page == PAGE_HOME ? SHELL_WIDTH - SIDEBAR_WIDTH : SHELL_WIDTH;
+    int map_x = x - (state->right_hand ? SHELL_WIDTH - map_width : 0);
+    if (action == HEADUNIT_TOUCH_DOWN)
+        state->map_touching = (state->page == PAGE_HOME || state->page == PAGE_NAVIGATION) &&
+                              map_x >= 0 && map_x < map_width && y >= 0 && y < DASHBOARD_HEIGHT;
+
+    if (state->map_touching) {
+        map_touch(state->map, action, map_x, y, map_width);
+        if (action == HEADUNIT_TOUCH_UP)
+            state->map_touching = FALSE;
 
         g_mutex_unlock(&shell->lock);
         return;
@@ -817,7 +838,8 @@ shell_render(Shell *shell, cairo_surface_t *surface)
             live->event_offset = 0;
     }
 
-    if (live->page == PAGE_MOTION) {
+    gboolean show_map = live->page == PAGE_HOME || live->page == PAGE_NAVIGATION;
+    if (live->page == PAGE_MOTION || show_map || map_navigating(live->map)) {
         if (!live->location)
             live->location = location_new(LOCATION_EXACT, NULL, NULL);
 
@@ -834,9 +856,26 @@ shell_render(Shell *shell, cairo_surface_t *surface)
     shell_state state = shell->state;
     g_mutex_unlock(&shell->lock);
 
+    state.map_revision = map_update(state.map, &state.readings, show_map, state.light, state.clock_12h);
     music_snapshot(state.music, &state.info);
     animation_render(shell, &state, surface);
     return shell->damage.output;
+}
+
+static void
+shell_pinch(Shell *shell, double scale)
+{
+    g_mutex_lock(&shell->lock);
+    shell_state *state = &shell->state;
+    if (state->map_touching && (state->page == PAGE_HOME || state->page == PAGE_NAVIGATION))
+        map_pinch(state->map, scale);
+    g_mutex_unlock(&shell->lock);
+}
+
+static double
+span(const ShellTouches *touches)
+{
+    return hypot(touches->x[1] - touches->x[0], touches->y[1] - touches->y[0]);
 }
 
 void
@@ -853,16 +892,24 @@ shell_finger(Shell *shell, ShellTouches *touches, headunit_touch_action action,
 
         touches->id[i] = id;
         touches->count++;
-        if (i == 1)
+        if (i == 1) {
             touches->pinching = TRUE;
+            shell_pinch(shell, 1.0);
+        }
     } else if (i == touches->count) {
         return;
     }
 
+    double previous = span(touches);
     touches->x[i] = x;
     touches->y[i] = y;
-    if (!touches->pinching)
+    if (!touches->pinching) {
         shell_touch(shell, action, x, y);
+    } else if (action == HEADUNIT_TOUCH_MOVE && touches->count == 2) {
+        double current = span(touches);
+        if (previous >= 12 && current >= 12)
+            shell_pinch(shell, CLAMP(current / previous, 0.5, 2.0));
+    }
 
     if (action == HEADUNIT_TOUCH_UP) {
         unsigned last = --touches->count;
