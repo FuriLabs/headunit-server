@@ -5,6 +5,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include "audio.h"
 #include "overdrive.h"
 #include "session.h"
 #include "usb.h"
@@ -17,6 +18,7 @@ struct session {
     GCancellable *cancellable;
     UsbConnection *usb;
     GDBusConnection *power_bus;
+    AudioCapture *audio;
     GMutex lock;
     session_options options;
     headunit_video_config config;
@@ -63,6 +65,14 @@ on_video_ready(void *userdata, const headunit_video_config *config)
     g_mutex_unlock(&session->lock);
     shell_set_status(session->shell, "PROJECTING");
     g_message("head unit requested %ux%u at %u fps", config->width, config->height, config->fps);
+}
+
+static void
+on_audio_ready(void *userdata, const headunit_audio_config *config)
+{
+    Session *session = userdata;
+    if (!session->audio)
+        session->audio = audio_capture_new(session->context, config);
 }
 
 static void
@@ -138,6 +148,8 @@ run_session(gpointer userdata)
     if (rc != HEADUNIT_OK)
         g_warning("head unit session failed: %d", rc);
 
+    audio_capture_free(g_steal_pointer(&session->audio));
+
     g_mutex_lock(&session->lock);
     session->video_ready = FALSE;
     session->result = rc;
@@ -164,7 +176,7 @@ session_new(Shell *shell, const session_options *options)
         .ca_path = options->ca,
         .insecure_accept_any_cert = options->insecure,
         .name = "Headunit Server",
-        .enable_audio = 0
+        .enable_audio = !options->no_audio
     };
 
     headunit_callbacks callbacks = {
@@ -173,7 +185,8 @@ session_new(Shell *shell, const session_options *options)
         .touch = on_touch,
         .key = on_key,
         .video_ready = on_video_ready,
-        .keyframe = on_keyframe
+        .keyframe = on_keyframe,
+        .audio_ready = on_audio_ready
     };
 
     session->context = headunit_init(&config, &callbacks);

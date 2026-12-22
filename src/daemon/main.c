@@ -201,6 +201,7 @@ main(int argc, char **argv)
     gboolean preview_enabled = FALSE;
     gchar *resolution = NULL;
     gboolean insecure = FALSE;
+    gboolean no_audio = FALSE;
     gint port = 5277;
     gint timeout_ms = 30000;
     gint bitrate = 2000;
@@ -222,6 +223,7 @@ main(int argc, char **argv)
         { "key", 0, 0, G_OPTION_ARG_FILENAME, &key, "Phone TLS private key", "PEM" },
         { "ca", 0, 0, G_OPTION_ARG_FILENAME, &ca, "Trusted CA certificate (otherwise system trust)", "PEM" },
         { "insecure", 0, 0, G_OPTION_ARG_NONE, &insecure, "Accept any peer certificate", NULL },
+        { "no-audio", 0, 0, G_OPTION_ARG_NONE, &no_audio, "Disable car audio output", NULL },
         { "bitrate", 0, 0, G_OPTION_ARG_INT, &bitrate, "Video bitrate in kbit/s (default 2000)", "KBPS" },
         { 0 }
     };
@@ -304,7 +306,8 @@ main(int argc, char **argv)
         .key = key,
         .ca = ca,
         .insecure = insecure,
-        .preview = preview_enabled
+        .preview = preview_enabled,
+        .no_audio = no_audio
     };
 
     result = run(shell, preview, projection ? &config : NULL, bitrate, default_config);

@@ -5,8 +5,8 @@ BINDIR ?= $(PREFIX)/bin
 SCHEMADIR ?= $(PREFIX)/share/glib-2.0/schemas
 SCHEMA = io.furios.headunit.gschema.xml
 
-CFLAGS = $(shell pkg-config --cflags libheadunit liborganicmaps glib-2.0 gio-2.0 gweather4 libgeoclue-2.0 libecal-2.0 json-glib-1.0 cairo gdk-pixbuf-2.0 libcurl libwebp sdl2 openh264) -Iinclude
-LDFLAGS = $(shell pkg-config --libs libheadunit liborganicmaps glib-2.0 gio-2.0 gweather4 libgeoclue-2.0 libecal-2.0 json-glib-1.0 cairo gdk-pixbuf-2.0 libcurl libwebp sdl2 openh264) -lm
+CFLAGS = $(shell pkg-config --cflags libheadunit liborganicmaps glib-2.0 gio-2.0 gweather4 libgeoclue-2.0 libecal-2.0 json-glib-1.0 cairo gdk-pixbuf-2.0 libcurl libwebp sdl2 openh264 libpulse libpulse-mainloop-glib) -Iinclude
+LDFLAGS = $(shell pkg-config --libs libheadunit liborganicmaps glib-2.0 gio-2.0 gweather4 libgeoclue-2.0 libecal-2.0 json-glib-1.0 cairo gdk-pixbuf-2.0 libcurl libwebp sdl2 openh264 libpulse libpulse-mainloop-glib) -lm
 
 SOURCES = $(wildcard src/daemon/*.c src/applet/*.c)
 OBJECTS = $(SOURCES:.c=.o)

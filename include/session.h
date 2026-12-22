@@ -22,6 +22,7 @@ typedef struct {
     const char *ca;
     int insecure;
     gboolean preview;
+    gboolean no_audio;
 } session_options;
 
 /**
