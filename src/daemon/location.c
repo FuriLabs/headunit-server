@@ -8,11 +8,17 @@
 #include <geoclue.h>
 
 #define DESKTOP_ID "io.furios.HeadunitServer"
+#define GEOCLUE_BUS_NAME "org.freedesktop.GeoClue2"
+#define GEOCLUE_MANAGER_PATH "/org/freedesktop/GeoClue2/Manager"
 #define FIX_TIMEOUT (10 * G_TIME_SPAN_SECOND)
 
 struct location {
-    GClueSimple *client;
+    GClueManager *manager;
+    GClueClient *client;
+    char *client_path;
+    char *fix_path;
     GCancellable *cancel;
+    GClueAccuracyLevel accuracy;
     LocationInfo info;
     gint64 expires;
     LocationCallback callback;
@@ -20,13 +26,8 @@ struct location {
 };
 
 static void
-location_changed(GClueSimple *client, GParamSpec *pspec, gpointer data)
+location_changed(Location *state, GClueLocation *fix)
 {
-    (void)pspec;
-
-    Location *state = data;
-    GClueLocation *fix = gclue_simple_get_location(client);
-
     state->info = (LocationInfo) {
         .status = LOCATION_WAITING,
         .speed = -1,
@@ -34,9 +35,6 @@ location_changed(GClueSimple *client, GParamSpec *pspec, gpointer data)
         .speed_mps = -1,
         .bearing = -1
     };
-
-    if (!fix)
-        return;
 
     gint64 now = g_get_real_time();
     gint64 age = 0;
@@ -68,20 +66,169 @@ location_changed(GClueSimple *client, GParamSpec *pspec, gpointer data)
 }
 
 static void
-geoclue_ready(GObject *source, GAsyncResult *result, gpointer data)
+client_deleted(GObject *source, GAsyncResult *result, gpointer data)
+{
+    (void)data;
+
+    g_autoptr(GError) error = NULL;
+    if (!gclue_manager_call_delete_client_finish(GCLUE_MANAGER(source), result, &error))
+        g_debug("Failed to delete location client: %s", error->message);
+}
+
+static void
+client_release(Location *state)
+{
+    if (state->client)
+        g_signal_handlers_disconnect_by_data(state->client, state);
+
+    if (state->manager && state->client_path)
+        gclue_manager_call_delete_client(state->manager, state->client_path, NULL,
+                                         client_deleted, NULL);
+
+    g_clear_object(&state->client);
+    g_clear_object(&state->manager);
+    g_clear_pointer(&state->client_path, g_free);
+    g_clear_pointer(&state->fix_path, g_free);
+}
+
+static void
+location_failed(Location *state, const GError *error)
+{
+    if (!state->cancel)
+        return;
+
+    state->info.status = LOCATION_UNAVAILABLE;
+    g_debug("Location unavailable: %s", error ? error->message : "Unknown error");
+    client_release(state);
+}
+
+static void
+fix_ready(GObject *source, GAsyncResult *result, gpointer data)
 {
     (void)source;
 
     Location *state = data;
     g_autoptr(GError) error = NULL;
-    g_autoptr(GClueSimple) client = gclue_simple_new_finish(result, &error);
+    g_autoptr(GClueLocation) fix = gclue_location_proxy_new_finish(result, &error);
+
+    if (state->cancel && state->client) {
+        /* Ignore a location proxy that completed after a newer fix arrived. */
+        if (fix && g_strcmp0(g_dbus_proxy_get_object_path(G_DBUS_PROXY(fix)), state->fix_path) == 0) {
+            location_changed(state, fix);
+        } else if (error) {
+            g_debug("Failed to read location: %s", error->message);
+        }
+    }
+
+    g_atomic_rc_box_release(state);
+}
+
+static void
+request_fix(Location *state, const char *path)
+{
+    if (!state->cancel || !path || g_str_equal(path, "/") ||
+        g_strcmp0(state->fix_path, path) == 0)
+        return;
+
+    g_free(state->fix_path);
+    state->fix_path = g_strdup(path);
+    gclue_location_proxy_new(g_dbus_proxy_get_connection(G_DBUS_PROXY(state->client)),
+                             G_DBUS_PROXY_FLAGS_NONE,
+                             GEOCLUE_BUS_NAME,
+                             path,
+                             state->cancel,
+                             fix_ready,
+                             g_atomic_rc_box_acquire(state));
+}
+
+static void
+location_updated(GClueClient *client, const char *old_path, const char *new_path, gpointer data)
+{
+    (void)client;
+    (void)old_path;
+
+    request_fix(data, new_path);
+}
+
+static void
+client_started(GObject *source, GAsyncResult *result, gpointer data)
+{
+    Location *state = data;
+    g_autoptr(GError) error = NULL;
+    GClueClient *client = GCLUE_CLIENT(source);
+
+    if (!gclue_client_call_start_finish(client, result, &error))
+        location_failed(state, error);
+    else if (state->cancel && state->client && !state->fix_path)
+        request_fix(state, gclue_client_get_location(client));
+
+    g_atomic_rc_box_release(state);
+}
+
+static void
+client_ready(GObject *source, GAsyncResult *result, gpointer data)
+{
+    (void)source;
+
+    Location *state = data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GClueClient) client = gclue_client_proxy_new_finish(result, &error);
+
     if (state->cancel && client) {
         state->client = g_steal_pointer(&client);
-        g_signal_connect(state->client, "notify::location", G_CALLBACK(location_changed), state);
-        location_changed(state->client, NULL, state);
-    } else if (state->cancel) {
-        state->info.status = LOCATION_UNAVAILABLE;
-        g_debug("Location unavailable: %s", error ? error->message : "Unknown error");
+        gclue_client_set_desktop_id(state->client, DESKTOP_ID);
+        gclue_client_set_requested_accuracy_level(state->client, state->accuracy);
+        g_signal_connect(state->client, "location-updated", G_CALLBACK(location_updated), state);
+        gclue_client_call_start(state->client, state->cancel, client_started,
+                                g_atomic_rc_box_acquire(state));
+    } else {
+        location_failed(state, error);
+    }
+
+    g_atomic_rc_box_release(state);
+}
+
+static void
+client_created(GObject *source, GAsyncResult *result, gpointer data)
+{
+    Location *state = data;
+    GClueManager *manager = GCLUE_MANAGER(source);
+    g_autoptr(GError) error = NULL;
+    g_autofree char *path = NULL;
+
+    if (!gclue_manager_call_create_client_finish(manager, &path, result, &error)) {
+        location_failed(state, error);
+    } else if (!state->cancel) {
+        gclue_manager_call_delete_client(manager, path, NULL, client_deleted, NULL);
+    } else {
+        state->client_path = g_steal_pointer(&path);
+        gclue_client_proxy_new(g_dbus_proxy_get_connection(G_DBUS_PROXY(manager)),
+                               G_DBUS_PROXY_FLAGS_NONE,
+                               GEOCLUE_BUS_NAME,
+                               state->client_path,
+                               state->cancel,
+                               client_ready,
+                               g_atomic_rc_box_acquire(state));
+    }
+
+    g_atomic_rc_box_release(state);
+}
+
+static void
+manager_ready(GObject *source, GAsyncResult *result, gpointer data)
+{
+    (void)source;
+
+    Location *state = data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GClueManager) manager = gclue_manager_proxy_new_for_bus_finish(result, &error);
+
+    if (state->cancel && manager) {
+        state->manager = g_steal_pointer(&manager);
+        gclue_manager_call_create_client(state->manager, NULL, client_created,
+                                         g_atomic_rc_box_acquire(state));
+    } else {
+        location_failed(state, error);
     }
 
     g_atomic_rc_box_release(state);
@@ -101,11 +248,14 @@ location_new(LocationAccuracy accuracy, LocationCallback callback, gpointer data
     state->callback = callback;
     state->data = data;
     state->cancel = g_cancellable_new();
-    gclue_simple_new(DESKTOP_ID,
-                     accuracy == LOCATION_EXACT ? GCLUE_ACCURACY_LEVEL_EXACT : GCLUE_ACCURACY_LEVEL_CITY,
-                     state->cancel,
-                     geoclue_ready,
-                     g_atomic_rc_box_acquire(state));
+    state->accuracy = accuracy == LOCATION_EXACT ? GCLUE_ACCURACY_LEVEL_EXACT : GCLUE_ACCURACY_LEVEL_CITY;
+    gclue_manager_proxy_new_for_bus(G_BUS_TYPE_SYSTEM,
+                                    G_DBUS_PROXY_FLAGS_NONE,
+                                    GEOCLUE_BUS_NAME,
+                                    GEOCLUE_MANAGER_PATH,
+                                    state->cancel,
+                                    manager_ready,
+                                    g_atomic_rc_box_acquire(state));
     return state;
 }
 
@@ -134,9 +284,6 @@ location_free(Location *state)
     state->data = NULL;
     g_cancellable_cancel(state->cancel);
     g_clear_object(&state->cancel);
-    if (state->client)
-        g_signal_handlers_disconnect_by_data(state->client, state);
-
-    g_clear_object(&state->client);
+    client_release(state);
     g_atomic_rc_box_release(state);
 }
