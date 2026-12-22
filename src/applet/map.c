@@ -108,6 +108,7 @@ struct map {
     gboolean pan_allowed;
     gboolean centered;
     gboolean located;
+    gboolean stale;
     gboolean positioned;
     int start_x;
     int start_y;
@@ -637,22 +638,29 @@ start(Map *map, gboolean light)
 static void
 location(Map *map, const LocationInfo *info)
 {
-    if (info->status != LOCATION_READY || !isfinite(info->latitude) || !isfinite(info->longitude) ||
-        fabs(info->latitude) > 90 || fabs(info->longitude) > 180) {
-        if (map->located) {
-            organicmaps_location_lost(map->engine);
+    gboolean stale = info->status != LOCATION_READY;
+    if (stale && map->located) {
+        if (!map->stale) {
+            map->stale = TRUE;
+            map->fix.speed = -1;
+            map->fix.bearing = -1;
             map->revision++;
         }
 
-        map->located = FALSE;
         return;
     }
 
-    /* The shell renders more often than GeoClue provides new fixes. */
-    if (map->located && map->fix.timestamp == info->timestamp)
+    if ((info->status != LOCATION_READY && info->status != LOCATION_STALE) ||
+        !isfinite(info->latitude) || !isfinite(info->longitude) ||
+        fabs(info->latitude) > 90 || fabs(info->longitude) > 180)
         return;
 
-    map->fix = (OrganicMapsFix) {
+    /* The shell renders more often than GeoClue provides new fixes. */
+    if (map->located && !map->stale && map->fix.timestamp == info->timestamp &&
+        map->fix.position.latitude == info->latitude && map->fix.position.longitude == info->longitude)
+        return;
+
+    OrganicMapsFix fix = {
         {
             info->latitude,
             info->longitude
@@ -663,13 +671,12 @@ location(Map *map, const LocationInfo *info)
         info->bearing
     };
 
-    gboolean located = organicmaps_location(map->engine, &map->fix);
-    if (!located && map->located)
-        map->revision++;
-
-    map->located = located;
-    if (!map->located)
+    if (!organicmaps_location(map->engine, &fix))
         return;
+
+    map->fix = fix;
+    map->located = TRUE;
+    map->stale = stale;
 
     check_region(map, g_get_monotonic_time());
 
@@ -1289,7 +1296,7 @@ pan_start(const Map *map, int x, int y, int width)
         if (navigation_banner_hit(x, y) ||
             navigation_lanes_hit(&map->nav, x, y))
             return FALSE;
-        if (map->camera.visible && map->located &&
+        if (map->camera.visible && map->located && !map->stale &&
             contains((cairo_rectangle_int_t) {
                 20,
                 navigation_warning_y(&map->nav),
@@ -1297,7 +1304,7 @@ pan_start(const Map *map, int x, int y, int width)
                 68
             }, x, y))
             return FALSE;
-        if (map->located && !map->nav.rebuilding && map->nav.guide.speed_limit_mps > 0 &&
+        if (map->located && !map->stale && !map->nav.rebuilding && map->nav.guide.speed_limit_mps > 0 &&
             contains(limit_rect(width), x, y))
             return FALSE;
     }
@@ -1456,7 +1463,7 @@ map_navigating(const Map *map)
 guint64
 map_update(Map *map, const LocationInfo *info, gboolean visible, gboolean light, gboolean clock_12h)
 {
-    if (!map->started && (visible || info->status == LOCATION_READY))
+    if (!map->started)
         start(map, light);
 
     if (map->engine) {
@@ -1996,7 +2003,7 @@ draw_controls(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg
             nav.open = FALSE;
             navigation_draw(cr, &nav, map->prefs.units, width, card, bg, fg, accent);
             double limit = nav.guide.speed_limit_mps;
-            if (map->located && !nav.rebuilding && limit > 0) {
+            if (map->located && !map->stale && !nav.rebuilding && limit > 0) {
                 char value[24];
                 cairo_rectangle_int_t rect = limit_rect(width);
                 g_snprintf(value, sizeof value, "%.0f", speed_value(map, limit));
@@ -2015,7 +2022,7 @@ draw_controls(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg
         center_text(cr, speed.x + speed.width / 2, speed.y + speed.height / 2, 30, fg, value);
     }
 
-    if (map->mode == GUIDANCE && map->camera.visible && map->located) {
+    if (map->mode == GUIDANCE && map->camera.visible && map->located && !map->stale) {
         char warning[64] = "Speed camera ahead";
         if (map->camera.limit_kmh > 0)
             g_snprintf(warning, sizeof warning, "Speed camera · %.0f",
@@ -2031,7 +2038,7 @@ draw_controls(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg
     for (int i = 0; i < 3; i++) {
         int icon = i == 0 ? ICON_PLUS : i == 1 ? ICON_MINUS :
                    map->located ? ICON_LOCATION : ICON_NO_LOCATION;
-        unsigned color = i < 2 ? fg : !map->located ? dim : map->centered ? accent : fg;
+        unsigned color = i < 2 ? fg : !map->located || map->stale ? dim : map->centered ? accent : fg;
         symbol_button(cr, control_rect(i), icon, card, color);
     }
 

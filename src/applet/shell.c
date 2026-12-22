@@ -839,15 +839,11 @@ shell_render(Shell *shell, cairo_surface_t *surface)
     }
 
     gboolean show_map = live->page == PAGE_HOME || live->page == PAGE_NAVIGATION;
-    if (live->page == PAGE_MOTION || show_map || map_navigating(live->map)) {
-        if (!live->location)
-            live->location = location_new(LOCATION_EXACT, NULL, NULL);
 
-        live->readings = location_read(live->location);
-    } else {
-        g_clear_pointer(&live->location, location_free);
-        live->readings = (LocationInfo){0};
-    }
+    if (!live->location)
+        live->location = location_new(LOCATION_EXACT, NULL, NULL);
+
+    live->readings = location_read(live->location);
 
     settings_update(live);
     live->width = cairo_image_surface_get_width(surface);

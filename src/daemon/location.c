@@ -6,11 +6,13 @@
 #include "location.h"
 
 #include <geoclue.h>
+#include <math.h>
 
 #define DESKTOP_ID "io.furios.HeadunitServer"
 #define GEOCLUE_BUS_NAME "org.freedesktop.GeoClue2"
 #define GEOCLUE_MANAGER_PATH "/org/freedesktop/GeoClue2/Manager"
 #define FIX_TIMEOUT (10 * G_TIME_SPAN_SECOND)
+#define RETRY_INTERVAL (5 * G_TIME_SPAN_SECOND)
 
 struct location {
     GClueManager *manager;
@@ -21,6 +23,7 @@ struct location {
     GClueAccuracyLevel accuracy;
     LocationInfo info;
     gint64 expires;
+    gint64 retry_at;
     LocationCallback callback;
     gpointer data;
 };
@@ -28,6 +31,12 @@ struct location {
 static void
 location_changed(Location *state, GClueLocation *fix)
 {
+    double latitude = gclue_location_get_latitude(fix);
+    double longitude = gclue_location_get_longitude(fix);
+    if (!isfinite(latitude) || !isfinite(longitude) ||
+        fabs(latitude) > 90 || fabs(longitude) > 180)
+        return;
+
     state->info = (LocationInfo) {
         .status = LOCATION_WAITING,
         .speed = -1,
@@ -50,8 +59,8 @@ location_changed(Location *state, GClueLocation *fix)
     double speed = gclue_location_get_speed(fix);
     double heading = gclue_location_get_heading(fix);
     state->info.status = LOCATION_READY;
-    state->info.latitude = gclue_location_get_latitude(fix);
-    state->info.longitude = gclue_location_get_longitude(fix);
+    state->info.latitude = latitude;
+    state->info.longitude = longitude;
     state->info.accuracy = gclue_location_get_accuracy(fix);
     state->info.timestamp = (now - age) / (double)G_TIME_SPAN_SECOND;
     state->info.speed_mps = speed >= 0 ? speed : -1;
@@ -97,9 +106,14 @@ location_failed(Location *state, const GError *error)
     if (!state->cancel)
         return;
 
-    state->info.status = LOCATION_UNAVAILABLE;
+    if (state->info.status == LOCATION_READY)
+        state->expires = 0;
+    else
+        state->info.status = LOCATION_UNAVAILABLE;
+
     g_debug("Location unavailable: %s", error ? error->message : "Unknown error");
     client_release(state);
+    state->retry_at = g_get_monotonic_time() + RETRY_INTERVAL;
 }
 
 static void
@@ -234,6 +248,19 @@ manager_ready(GObject *source, GAsyncResult *result, gpointer data)
     g_atomic_rc_box_release(state);
 }
 
+static void
+start_client(Location *state)
+{
+    state->retry_at = 0;
+    gclue_manager_proxy_new_for_bus(G_BUS_TYPE_SYSTEM,
+                                    G_DBUS_PROXY_FLAGS_NONE,
+                                    GEOCLUE_BUS_NAME,
+                                    GEOCLUE_MANAGER_PATH,
+                                    state->cancel,
+                                    manager_ready,
+                                    g_atomic_rc_box_acquire(state));
+}
+
 Location *
 location_new(LocationAccuracy accuracy, LocationCallback callback, gpointer data)
 {
@@ -249,29 +276,28 @@ location_new(LocationAccuracy accuracy, LocationCallback callback, gpointer data
     state->data = data;
     state->cancel = g_cancellable_new();
     state->accuracy = accuracy == LOCATION_EXACT ? GCLUE_ACCURACY_LEVEL_EXACT : GCLUE_ACCURACY_LEVEL_CITY;
-    gclue_manager_proxy_new_for_bus(G_BUS_TYPE_SYSTEM,
-                                    G_DBUS_PROXY_FLAGS_NONE,
-                                    GEOCLUE_BUS_NAME,
-                                    GEOCLUE_MANAGER_PATH,
-                                    state->cancel,
-                                    manager_ready,
-                                    g_atomic_rc_box_acquire(state));
+    start_client(state);
     return state;
 }
 
 LocationInfo
 location_read(Location *state)
 {
-    if (state->info.status == LOCATION_READY && g_get_monotonic_time() >= state->expires)
-        return (LocationInfo) {
-            .status = LOCATION_STALE,
-            .speed = -1,
-            .heading = -1,
-            .speed_mps = -1,
-            .bearing = -1
-        };
+    gint64 now = g_get_monotonic_time();
+    if (state->retry_at && now >= state->retry_at)
+        start_client(state);
 
-    return state->info;
+    LocationInfo info = state->info;
+    if (info.status == LOCATION_READY && now >= state->expires) {
+        /* Keep the position and its real timestamp */
+        info.status = LOCATION_STALE;
+        info.speed = -1;
+        info.heading = -1;
+        info.speed_mps = -1;
+        info.bearing = -1;
+    }
+
+    return info;
 }
 
 void
