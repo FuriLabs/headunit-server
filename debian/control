@@ -1,0 +1,31 @@
+Source: headunit-server
+Section: utils
+Priority: optional
+Maintainer: Bardia Moshiri <bardia@furilabs.com>
+Build-Depends: debhelper-compat (= 13),
+               gcc,
+               make,
+               pkg-config,
+               libheadunit-dev,
+               liborganicmaps-dev,
+               libglib2.0-dev,
+               libgweather-4-dev,
+               libgeoclue-2-dev,
+               libecal2.0-dev,
+               libjson-glib-dev,
+               libcairo2-dev,
+               libgdk-pixbuf-2.0-dev,
+               libcurl4-openssl-dev,
+               libwebp-dev,
+               libsdl2-dev,
+               libopenh264-dev,
+               libpulse-dev,
+Standards-Version: 4.7.0
+Vcs-Browser: https://github.com/furilabs/headunit-server
+Vcs-Git: https://github.com/furilabs/headunit-server.git
+
+Package: headunit-server
+Architecture: any
+Depends: ${misc:Depends},
+         ${shlibs:Depends},
+Description: Android Auto projection service
