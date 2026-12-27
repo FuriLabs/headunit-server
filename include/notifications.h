@@ -11,6 +11,7 @@
 typedef struct notifications Notifications;
 
 #define NOTIFICATION_LIMIT 3
+#define NOTIFICATION_TEXT_LIMIT 40
 
 typedef struct {
     guint64 serial;

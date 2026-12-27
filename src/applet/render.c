@@ -143,8 +143,8 @@ draw_notification_list(cairo_t *cr, const shell_state *state, const Motion *moti
         cairo_save(cr);
         cairo_rectangle(cr, 888, y, 304, 56);
         cairo_clip(cr);
-        media_label(cr, 890, y + 22, 18, active ? accent : fg, heading, TRUE);
-        media_label(cr, 890, y + 45, 18, dim, state->hidden ? "Message hidden" : item->body, FALSE);
+        notification_label(cr, 890, y + 22, 302, 18, active ? accent : fg, heading, TRUE);
+        notification_label(cr, 890, y + 45, 302, 18, dim, state->hidden ? "Message hidden" : item->body, FALSE);
         cairo_restore(cr);
 
         cairo_save(cr);

@@ -71,6 +71,22 @@ text(cairo_t *cr, double x, double y, double size, unsigned color,
      const char *label, gboolean bold);
 
 /**
+ * Draw a single notification line.
+ *
+ * @param cr Cairo context
+ * @param x Horizontal position
+ * @param y Vertical baseline
+ * @param width Available width in pixels
+ * @param size Size in pixels
+ * @param color RGB color
+ * @param label Plain text
+ * @param bold Use bold text
+ */
+void
+notification_label(cairo_t *cr, double x, double y, int width, double size,
+                   unsigned color, const char *label, gboolean bold);
+
+/**
  * Draw text centered on a point.
  *
  * @param cr Cairo context

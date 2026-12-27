@@ -40,17 +40,162 @@ inbox_unref(gpointer data)
     g_atomic_rc_box_release_full(data, inbox_clear);
 }
 
+static const char *
+tag_end(const char *value, gboolean *space)
+{
+    static const char * const tags[] = {
+        "b", "i", "u", "s", "a", "img", "span", "strong", "em", "small",
+        "big", "tt", "font", "sub", "sup", "br", "p", "div"
+    };
+
+    const char *name = value + 1;
+    if (*name == '/')
+        name++;
+
+    const char *end = name;
+    while (g_ascii_isalpha(*end))
+        end++;
+
+    if (*end != '>' && *end != '/' && !g_ascii_isspace(*end))
+        return NULL;
+
+    for (gsize i = 0; i < G_N_ELEMENTS(tags); i++) {
+        if (strlen(tags[i]) != (gsize)(end - name) ||
+            g_ascii_strncasecmp(name, tags[i], end - name))
+            continue;
+
+        /* A quoted attribute can contain '>' without ending the tag. */
+        char quote = 0;
+        for (const char *p = end; *p; p++) {
+            if (quote) {
+                if (*p == quote)
+                    quote = 0;
+            } else if (*p == '"' || *p == '\'') {
+                quote = *p;
+            } else if (*p == '<') {
+                return NULL;
+            } else if (*p == '>') {
+                *space = !strcmp(tags[i], "br") || !strcmp(tags[i], "p") ||
+                         !strcmp(tags[i], "div");
+                return p + 1;
+            }
+        }
+
+        break;
+    }
+
+    return NULL;
+}
+
+static const char *
+entity_end(const char *value, gunichar *character)
+{
+    static const struct {
+        const char *name;
+        gunichar character;
+    } entities[] = {
+        { "&amp;", '&' },
+        { "&lt;", '<' },
+        { "&gt;", '>' },
+        { "&quot;", '"' },
+        { "&apos;", '\'' },
+        { "&nbsp;", ' ' },
+        { "&ndash;", 0x2013 },
+        { "&mdash;", 0x2014 },
+        { "&hellip;", 0x2026 },
+        { "&bull;", 0x2022 },
+        { "&lsquo;", 0x2018 },
+        { "&rsquo;", 0x2019 },
+        { "&ldquo;", 0x201c },
+        { "&rdquo;", 0x201d }
+    };
+
+    for (gsize i = 0; i < G_N_ELEMENTS(entities); i++) {
+        if (g_str_has_prefix(value, entities[i].name)) {
+            *character = entities[i].character;
+            return value + strlen(entities[i].name);
+        }
+    }
+
+    if (value[1] != '#')
+        return NULL;
+
+    const char *p = value + 2;
+    gboolean hex = *p == 'x' || *p == 'X';
+    if (hex)
+        p++;
+
+    const char *start = p;
+    guint code = 0;
+    while (hex ? g_ascii_isxdigit(*p) : g_ascii_isdigit(*p)) {
+        code = code * (hex ? 16 : 10) + g_ascii_xdigit_value(*p++);
+        if (code > 0x10ffff)
+            return NULL;
+    }
+
+    if (p != start && *p == ';' && code && g_unichar_validate(code)) {
+        *character = code;
+        return p + 1;
+    }
+
+    return NULL;
+}
+
+static void
+plain_text(const char *value, char *dest, gsize size)
+{
+    if (!size)
+        return;
+
+    gsize used = 0;
+    gboolean space = FALSE;
+
+    while (*value && used < size - 1) {
+        gunichar character = g_utf8_get_char(value);
+        const char *next = g_utf8_next_char(value);
+        if (character == '<') {
+            gboolean separates = FALSE;
+            const char *end = tag_end(value, &separates);
+            if (end) {
+                space |= separates;
+                value = end;
+                continue;
+            }
+        } else if (character == '&') {
+            const char *end = entity_end(value, &character);
+            if (end)
+                next = end;
+        }
+        value = next;
+
+        if (g_unichar_isspace(character)) {
+            space = TRUE;
+            continue;
+        }
+        if (g_unichar_type(character) == G_UNICODE_CONTROL)
+            continue;
+
+        char encoded[6];
+        int length = g_unichar_to_utf8(character, encoded);
+        if (used + (space && used) + length >= size)
+            break;
+
+        if (space && used)
+            dest[used++] = ' ';
+        memcpy(dest + used, encoded, length);
+        used += length;
+        space = FALSE;
+    }
+
+    dest[used] = 0;
+}
+
 static void
 read_field(GVariant *args, guint index, char *dest, gsize size)
 {
-    const char *value, *end;
+    const char *value;
     g_variant_get_child(args, index, "&s", &value);
-    g_strlcpy(dest, value, size);
-
-    if (!g_utf8_validate(dest, -1, &end))
-        dest[end - dest] = 0;
-
-    g_strdelimit(dest, "\r\n\t", ' ');
+    plain_text(value, dest, size);
 }
 
 static GDBusMessage *

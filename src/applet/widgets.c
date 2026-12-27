@@ -6,6 +6,8 @@
 #include "widgets.h"
 #include "settings.h"
 
+#include <pango/pangocairo.h>
+
 void
 set_color(cairo_t *cr, unsigned color)
 {
@@ -44,6 +46,51 @@ text(cairo_t *cr, double x, double y, double size, unsigned color,
     set_color(cr, color);
     cairo_move_to(cr, x, y);
     cairo_show_text(cr, label);
+}
+
+static PangoLayout *
+notification_layout(cairo_t *cr, int width, double size, const char *label, gboolean bold)
+{
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    PangoFontDescription *font = pango_font_description_new();
+    pango_font_description_set_family(font, "Sans");
+    pango_font_description_set_absolute_size(font, size * PANGO_SCALE);
+    pango_font_description_set_weight(font, bold ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
+    pango_layout_set_font_description(layout, font);
+    pango_font_description_free(font);
+
+    pango_layout_set_text(layout, label, -1);
+    pango_layout_set_single_paragraph_mode(layout, TRUE);
+
+    /* Count display characters including combining marks and joined emoji as a single grapheme cluster. */
+    int count, characters = 0;
+    const PangoLogAttr *attrs = pango_layout_get_log_attrs_readonly(layout, &count);
+    for (int i = 1; i < count - 1; i++) {
+        if (attrs[i].is_cursor_position && ++characters == NOTIFICATION_TEXT_LIMIT) {
+            const char *end = g_utf8_offset_to_pointer(label, i);
+            g_autofree char *shortened = g_strdup_printf("%.*s...", (int)(end - label), label);
+            pango_layout_set_text(layout, shortened, -1);
+            break;
+        }
+    }
+
+    pango_layout_set_width(layout, width * PANGO_SCALE);
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+    return layout;
+}
+
+void
+notification_label(cairo_t *cr, double x, double y, int width, double size,
+                   unsigned color, const char *label, gboolean bold)
+{
+    if (width <= 0 || !*label)
+        return;
+
+    PangoLayout *layout = notification_layout(cr, width, size, label, bold);
+    set_color(cr, color);
+    cairo_move_to(cr, x, y - (double)pango_layout_get_baseline(layout) / PANGO_SCALE);
+    pango_cairo_show_layout(cr, layout);
+    g_object_unref(layout);
 }
 
 void
@@ -518,8 +565,8 @@ draw_banner(cairo_t *cr, const shell_state *state, const NotificationItem *note)
     rounded_rect(cr, 66, 62, 6, 94, 3, accent);
     cairo_rectangle(cr, 86, 40, 615, 138);
     cairo_clip(cr);
-    text(cr, 90, 76, 19, accent, *note->app ? note->app : "Notification", TRUE);
-    text(cr, 90, 118, 27, fg, state->hidden ? "New notification" : note->title, TRUE);
-    text(cr, 90, 154, 22, dim, state->hidden ? "Message hidden" : note->body, FALSE);
+    notification_label(cr, 90, 76, 611, 19, accent, *note->app ? note->app : "Notification", TRUE);
+    notification_label(cr, 90, 118, 611, 27, fg, state->hidden ? "New notification" : note->title, TRUE);
+    notification_label(cr, 90, 154, 611, 22, dim, state->hidden ? "Message hidden" : note->body, FALSE);
     cairo_restore(cr);
 }
