@@ -43,6 +43,12 @@
 #define SEARCH_SUBMIT_X 684
 #define PIN_BUTTON_WIDTH 196
 #define OVERVIEW_SAMPLES 2048
+#define ROUTE_CHOICES 4
+#define ROUTE_MENU_HEADER 48
+#define ROUTE_MENU_ROW 72
+#define ROUTE_MENU_FOOTER 44
+#define ROUTE_MENU_PADDING 8
+#define ROUTE_MENU_REFRESH G_TIME_SPAN_SECOND
 
 enum {
     HISTORY,
@@ -131,9 +137,13 @@ struct map {
     char coverage[160];
     Navigation nav;
     unsigned avoid;
-    unsigned variant;
+    size_t variant;
+    OrganicMapsAlternative routes[ROUTE_CHOICES];
+    size_t route_count;
+    gint64 routes_at;
+    gboolean routes_open;
+    gboolean route_error;
     gboolean clock_12h;
-    gboolean no_alternative;
     gboolean overview;
     gint64 arrival_minute;
     MapMode mode;
@@ -268,6 +278,39 @@ panel_layout(const Map *map, int width)
     return layout;
 }
 
+static gboolean
+routes_available(const Map *map)
+{
+    return (map->mode == PREVIEW || map->mode == GUIDANCE) &&
+           !map->nav.rebuilding && map->route_count;
+}
+
+static cairo_rectangle_int_t
+routes_rect(const Map *map, int width)
+{
+    cairo_rectangle_int_t rect = panel_layout(map, width).body;
+    int height = ROUTE_MENU_HEADER + ROUTE_MENU_PADDING +
+                 (int)map->route_count * ROUTE_MENU_ROW;
+    if (map->route_count < 2)
+        height += ROUTE_MENU_FOOTER;
+
+    rect.y -= height + PANEL_GAP;
+    rect.height = height;
+    return rect;
+}
+
+static cairo_rectangle_int_t
+route_row(const Map *map, int width, size_t index)
+{
+    cairo_rectangle_int_t rect = routes_rect(map, width);
+    return (cairo_rectangle_int_t) {
+        rect.x + ROUTE_MENU_PADDING,
+        rect.y + ROUTE_MENU_HEADER + (int)index * ROUTE_MENU_ROW,
+        rect.width - ROUTE_MENU_PADDING * 2,
+        ROUTE_MENU_ROW - 6
+    };
+}
+
 static int
 control_at(int x, int y)
 {
@@ -303,7 +346,7 @@ credit_rect(const Map *map, int width)
     int x = width - MAP_MARGIN - CREDIT_WIDTH;
     int y = MAP_MARGIN;
 
-    if ((map->mode == PIN && x < 424) || (map->mode == PREVIEW && x < 582))
+    if ((map->mode == PIN && x < 424) || (map->mode == PREVIEW && x < 250))
         y = 100;
 
     return (cairo_rectangle_int_t) {
@@ -351,6 +394,47 @@ read_frame(Map *map)
 }
 
 static void
+clear_routes(Map *map)
+{
+    if (map->routes_open)
+        map->pressed = FALSE;
+    map->route_count = 0;
+    map->variant = 0;
+    map->routes_open = FALSE;
+    map->route_error = FALSE;
+    map->routes_at = 0;
+}
+
+static void
+refresh_routes(Map *map)
+{
+    OrganicMapsAlternative routes[ROUTE_CHOICES] = { 0 };
+    size_t count = 0;
+    if (!organicmaps_alternatives(map->engine, routes, G_N_ELEMENTS(routes), &count))
+        count = 0;
+
+    /*
+     * The engine returns the active route first and filters out alternatives
+     * that can no longer be joined from the current position during guidance.
+     */
+    if (count && map->route_count && routes[0].route_id != map->routes[0].route_id) {
+        map->routes_open = FALSE;
+        map->pressed = FALSE;
+    }
+
+    map->route_count = MIN(count, G_N_ELEMENTS(map->routes));
+    memcpy(map->routes, routes, sizeof map->routes);
+    map->variant = map->route_count ? map->routes[0].index : 0;
+    map->routes_at = g_get_monotonic_time() + ROUTE_MENU_REFRESH;
+    if (!map->route_count && map->routes_open) {
+        map->routes_open = FALSE;
+        map->pressed = FALSE;
+    }
+
+    map->revision++;
+}
+
+static void
 route_changed(Map *map, gboolean geometry)
 {
     if (map->mode != BUILDING && map->mode != PREVIEW && map->mode != GUIDANCE)
@@ -360,8 +444,10 @@ route_changed(Map *map, gboolean geometry)
     if (!organicmaps_route_status(map->engine, &route))
         return;
 
-    if (!route.ready || route.finished || route.rebuilding)
+    if (!route.ready || route.finished || route.rebuilding || route.building) {
         map->nav.open = FALSE;
+        clear_routes(map);
+    }
 
     if (route.finished) {
         organicmaps_stop(map->engine);
@@ -382,6 +468,14 @@ route_changed(Map *map, gboolean geometry)
 
         map->status[0] = 0;
         navigation_update(&map->nav, map->engine, geometry || map->mode == PREVIEW);
+        if (geometry || !map->route_count) {
+            /* Do not change the row under a finger during a route rebuild. */
+            if (map->routes_open && map->pressed) {
+                map->routes_open = FALSE;
+                map->pressed = FALSE;
+            }
+            refresh_routes(map);
+        }
     } else if (route.result != OM_ROUTE_PENDING) {
         char id[256];
         map->mode = PIN;
@@ -880,8 +974,7 @@ plan(Map *map, OrganicMapsCoordinate start, gboolean manual)
 
     map->overview = FALSE;
     map->nav = (Navigation) { 0 };
-    map->variant = 0;
-    map->no_alternative = FALSE;
+    clear_routes(map);
 
     if (organicmaps_route(map->engine, points, G_N_ELEMENTS(points), OM_CAR, map->avoid)) {
         map->mode = BUILDING;
@@ -1096,13 +1189,23 @@ panel(Map *map, int x, int y, int width)
         map->mode = BROWSE;
         map->status[0] = 0;
         map->manual = FALSE;
+        clear_routes(map);
         map->destination = (OrganicMapsPlace) { 0 };
         map->overview = FALSE;
         return TRUE;
     }
 
-    if (!action || map->mode == BUILDING)
+    if (!action || map->mode == BUILDING) {
+        if (routes_available(map)) {
+            map->routes_open = !map->routes_open;
+            map->route_error = FALSE;
+            if (map->routes_open)
+                refresh_routes(map);
+        }
         return TRUE;
+    }
+
+    map->routes_open = FALSE;
 
     if (map->mode == PIN) {
         if (map->located)
@@ -1113,6 +1216,7 @@ panel(Map *map, int x, int y, int width)
         /* A preview from a manually chosen start cannot be followed as live guidance. */
         organicmaps_stop(map->engine);
         map->manual = FALSE;
+        clear_routes(map);
         begin_query(map, TRUE);
     } else if (map->mode == PREVIEW) {
         if (organicmaps_follow(map->engine)) {
@@ -1120,11 +1224,48 @@ panel(Map *map, int x, int y, int width)
             map->mode = GUIDANCE;
             map->centered = TRUE;
             navigation_update(&map->nav, map->engine, FALSE);
+            refresh_routes(map);
             map->status[0] = 0;
         } else {
             g_strlcpy(map->status, "Could not start guidance", sizeof map->status);
         }
     }
+
+    return TRUE;
+}
+
+static gboolean
+routes_tap(Map *map, int x, int y, int width)
+{
+    if (!map->routes_open)
+        return FALSE;
+
+    if (contains(routes_rect(map, width), x, y)) {
+        for (size_t i = 0; i < map->route_count; i++) {
+            if (!contains(route_row(map, width, i), x, y))
+                continue;
+
+            OrganicMapsAlternative selected = map->routes[i];
+            if (selected.active) {
+                map->routes_open = FALSE;
+            } else if (organicmaps_alternative(map->engine, selected.route_id, selected.index)) {
+                map->routes_open = FALSE;
+                map->route_error = FALSE;
+                route_changed(map, TRUE);
+            } else {
+                map->route_error = TRUE;
+                refresh_routes(map);
+            }
+            break;
+        }
+
+        return TRUE;
+    }
+
+    map->routes_open = FALSE;
+    PanelLayout layout = panel_layout(map, width);
+    if (contains(layout.action, x, y) || contains(layout.close, x, y))
+        return FALSE;
 
     return TRUE;
 }
@@ -1147,29 +1288,16 @@ tap(Map *map, int x, int y, int width)
         return;
     }
 
+    if (routes_tap(map, x, y, width))
+        return;
+
     cairo_rectangle_int_t credit = credit_rect(map, width);
     if (contains(credit, x, y)) {
         open_credit(x >= credit.x + CREDIT_SPLIT);
         return;
     }
 
-    if (map->mode == PREVIEW && y < 105 && x >= 260 && x < 570) {
-        unsigned next = map->variant + 1;
-        if (organicmaps_alternative(map->engine, next)) {
-            map->variant = next;
-        } else if (map->variant && organicmaps_alternative(map->engine, 0)) {
-            map->variant = 0;
-        } else {
-            map->no_alternative = TRUE;
-            return;
-        }
-
-        map->no_alternative = FALSE;
-        route_changed(map, TRUE);
-        return;
-    }
-
-    if ((map->mode == PREVIEW && y < 105 && x < 260) ||
+    if ((map->mode == PREVIEW && y >= 20 && y < 88 && x >= 20 && x < 250) ||
         (map->mode == GUIDANCE && !map->nav.rebuilding && navigation_banner_hit(x, y))) {
         map->nav.open = TRUE;
         map->nav.offset = 0;
@@ -1264,7 +1392,7 @@ tap(Map *map, int x, int y, int width)
 static gboolean
 can_move(const Map *map)
 {
-    return !map->sheet && !map->nav.open &&
+    return !map->sheet && !map->nav.open && !map->routes_open &&
            (map->mode == BROWSE || map->mode >= PIN);
 }
 
@@ -1290,7 +1418,7 @@ pan_start(const Map *map, int x, int y, int width)
             return FALSE;
     } else if (map->mode == PIN && y < 100 && x < 424) {
         return FALSE;
-    } else if (map->mode == PREVIEW && y < 105 && x < 570) {
+    } else if (map->mode == PREVIEW && y < 100 && x < 250) {
         return FALSE;
     } else if (map->mode == GUIDANCE) {
         if (navigation_banner_hit(x, y) ||
@@ -1507,8 +1635,16 @@ map_update(Map *map, const LocationInfo *info, gboolean visible, gboolean light,
         g_free(event);
     }
 
-    if (!visible)
+    if (!visible) {
         map->pressed = FALSE;
+        if (map->routes_open) {
+            map->routes_open = FALSE;
+            map->revision++;
+        }
+    }
+
+    if (map->routes_open && !map->pressed && g_get_monotonic_time() >= map->routes_at)
+        refresh_routes(map);
 
     if (map->mode == GUIDANCE || map->mode == PREVIEW) {
         /* Track arrival time by the displayed minute instead of updating it every frame. */
@@ -1889,14 +2025,49 @@ draw_search(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
 }
 
 static void
+route_duration(char *out, size_t size, int seconds)
+{
+    int minutes = (int)((MAX(0, seconds) + 59LL) / 60);
+    if (minutes >= 60)
+        g_snprintf(out, size, "%d h %d min", minutes / 60, minutes % 60);
+    else
+        g_snprintf(out, size, "%d min", minutes);
+}
+
+static char *
+route_arrival(const Map *map, int seconds)
+{
+    gint64 time = g_get_real_time() / G_TIME_SPAN_SECOND + MAX(0, seconds);
+    g_autoptr(GDateTime) arrival = g_date_time_new_from_unix_local(time);
+    int minutes = g_date_time_get_hour(arrival) * 60 + g_date_time_get_minute(arrival);
+    return format_clock(minutes, map->clock_12h);
+}
+
+static void
+route_chevron(cairo_t *cr, double x, double y, gboolean open, unsigned color)
+{
+    cairo_save(cr);
+    set_color(cr, color);
+    cairo_set_line_width(cr, 3);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_move_to(cr, x - 8, y + (open ? 4 : -4));
+    cairo_line_to(cr, x, y + (open ? -4 : 4));
+    cairo_line_to(cr, x + 8, y + (open ? 4 : -4));
+    cairo_stroke(cr);
+    cairo_restore(cr);
+}
+
+static void
 draw_panel(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
            unsigned fg, unsigned dim, unsigned accent)
 {
     const OrganicMapsGuidance *guide = &map->nav.guide;
     const char *title = map->destination.name;
     const char *subtitle = map->status[0] ? map->status : map->destination.address;
+    gboolean selectable = routes_available(map);
     int icon = ICON_ROUTE;
-    char detail[160], distance[32];
+    char heading[128], detail[160], distance[32], duration[32];
 
     if (map->mode == PIN && !map->located) {
         icon = ICON_POINT;
@@ -1905,13 +2076,25 @@ draw_panel(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
     } else if (map->mode == PREVIEW || map->mode == GUIDANCE) {
         icon = map->mode == GUIDANCE ? ICON_STOP : map->manual || !map->located ? ICON_POINT : ICON_START;
         if (!map->status[0]) {
-            if (guide->seconds > 0) {
-                navigation_distance(distance, sizeof distance, guide->remaining_m, map->prefs.units);
-                g_autoptr(GDateTime) arrival = g_date_time_new_from_unix_local(map->arrival_minute * 60);
-                int minutes = g_date_time_get_hour(arrival) * 60 + g_date_time_get_minute(arrival);
-                g_autofree char *clock = format_clock(minutes, map->clock_12h);
-                g_snprintf(detail, sizeof detail, "%s · %d min · ETA %s",
-                           distance, (guide->seconds + 59) / 60, clock);
+            double remaining = guide->remaining_m;
+            int seconds = guide->seconds;
+            if (map->route_count && (map->mode == PREVIEW || seconds <= 0)) {
+                remaining = map->routes[0].remaining_m;
+                seconds = map->routes[0].seconds;
+            }
+
+            if (seconds > 0 || selectable) {
+                navigation_distance(distance, sizeof distance, remaining, map->prefs.units);
+                route_duration(duration, sizeof duration, seconds);
+                if (map->mode == GUIDANCE) {
+                    g_autofree char *clock = route_arrival(map, seconds);
+                    g_snprintf(heading, sizeof heading, "%s - %s", duration, distance);
+                    g_snprintf(detail, sizeof detail, "ETA %s - Route %zu", clock, map->variant + 1);
+                    title = heading;
+                } else {
+                    g_snprintf(detail, sizeof detail, "Route %zu - %s - %s",
+                               map->variant + 1, duration, distance);
+                }
                 subtitle = detail;
             } else {
                 subtitle = "Route ready";
@@ -1927,20 +2110,17 @@ draw_panel(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
     int tx = rect.x + 18;
     int text_width = layout.action.x - PANEL_INSET - tx;
 
-    if (map->mode == GUIDANCE) {
-        cairo_save(cr);
-        cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-        cairo_set_font_size(cr, 23);
-        cairo_text_extents_t ext;
-        cairo_text_extents(cr, subtitle, &ext);
-        double size = ext.width > text_width ? MAX(16.0, 23.0 * text_width / ext.width) : 23.0;
-        cairo_rectangle(cr, tx, rect.y, text_width, rect.height);
-        cairo_clip(cr);
-        center_text(cr, tx + text_width / 2.0, rect.y + rect.height / 2.0, size, fg, subtitle);
-        cairo_restore(cr);
+    if (selectable) {
+        text_width -= 36;
+        route_chevron(cr, layout.action.x - 26, rect.y + rect.height / 2.0,
+                      map->routes_open, accent);
+    }
+
+    if (map->mode == GUIDANCE && (map->status[0] || title != heading)) {
+        label(cr, tx, rect.y + 43, text_width, 21, fg, subtitle);
     } else {
-        label(cr, tx, rect.y + 27, text_width, 23, fg, title);
-        label(cr, tx, rect.y + 51, text_width, 19, dim, subtitle);
+        label(cr, tx, rect.y + 29, text_width, map->mode == GUIDANCE ? 25 : 23, fg, title);
+        label(cr, tx, rect.y + 53, text_width, 19, dim, subtitle);
     }
 
     if (map->mode == GUIDANCE) {
@@ -1949,6 +2129,55 @@ draw_panel(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
         gboolean enabled = map->mode != BUILDING;
         symbol_button(cr, layout.action, icon, enabled ? accent : bg, enabled ? card : dim);
         symbol_button(cr, layout.close, ICON_CLOSE, bg, fg);
+    }
+}
+
+static void
+draw_routes(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
+            unsigned fg, unsigned dim, unsigned accent)
+{
+    if (!map->routes_open || !routes_available(map))
+        return;
+
+    cairo_rectangle_int_t rect = routes_rect(map, width);
+    rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 27, card);
+    label(cr, rect.x + 20, rect.y + 32, rect.width - 40, 23, fg,
+          map->route_error ? "Route no longer available" : "Choose route");
+
+    for (size_t i = 0; i < map->route_count; i++) {
+        const OrganicMapsAlternative *route = &map->routes[i];
+        cairo_rectangle_int_t row = route_row(map, width, i);
+        unsigned primary = route->active ? accent : fg;
+        char title[32], time[32], distance[32], eta[64];
+        g_snprintf(title, sizeof title, "Route %zu", route->index + 1);
+        route_duration(time, sizeof time, route->seconds);
+        navigation_distance(distance, sizeof distance, route->remaining_m, map->prefs.units);
+        g_autofree char *clock = route_arrival(map, route->seconds);
+        g_snprintf(eta, sizeof eta, "ETA %s", clock);
+
+        rounded_rect(cr, row.x, row.y, row.width, row.height, 18, bg);
+        cairo_save(cr);
+        set_color(cr, primary);
+        cairo_set_line_width(cr, 3);
+        cairo_arc(cr, row.x + 26, row.y + row.height / 2.0, 10, 0, 2 * G_PI);
+        cairo_stroke(cr);
+        if (route->active) {
+            cairo_arc(cr, row.x + 26, row.y + row.height / 2.0, 5, 0, 2 * G_PI);
+            cairo_fill(cr);
+        }
+        cairo_restore(cr);
+
+        int left = row.x + 48;
+        int left_width = row.width / 2 - 48;
+        label(cr, left, row.y + 27, left_width, 23, primary, title);
+        label(cr, left, row.y + 51, left_width, 18, dim, eta);
+        center_text(cr, row.x + row.width * 0.75, row.y + 21, 24, primary, time);
+        center_text(cr, row.x + row.width * 0.75, row.y + 48, 20, dim, distance);
+    }
+
+    if (map->route_count < 2) {
+        const char *message = map->mode == GUIDANCE ? "No other routes from here" : "No other routes available";
+        center_text(cr, rect.x + rect.width / 2.0, rect.y + rect.height - 26, 19, dim, message);
     }
 }
 
@@ -1994,10 +2223,7 @@ draw_controls(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg
         draw_panel(cr, map, width, card, bg, fg, dim, accent);
 
         if (map->mode == PREVIEW) {
-            char variant[48];
-            g_snprintf(variant, sizeof variant, "Route %u · Alternatives", map->variant + 1);
             button(cr, 20, 20, 230, "Turns", card, fg);
-            button(cr, 266, 20, 304, map->no_alternative ? "No other route" : variant, card, fg);
         } else if (map->mode == GUIDANCE) {
             Navigation nav = map->nav;
             nav.open = FALSE;
@@ -2025,7 +2251,7 @@ draw_controls(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg
     if (map->mode == GUIDANCE && map->camera.visible && map->located && !map->stale) {
         char warning[64] = "Speed camera ahead";
         if (map->camera.limit_kmh > 0)
-            g_snprintf(warning, sizeof warning, "Speed camera · %.0f",
+            g_snprintf(warning, sizeof warning, "Speed camera - %.0f",
                        speed_value(map, map->camera.limit_kmh / 3.6));
         button(cr, 20, navigation_warning_y(&map->nav), 370, warning,
                map->camera.exceeded ? 0xba3546 : 0xffc14a,
@@ -2043,6 +2269,7 @@ draw_controls(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg
     }
 
     draw_credit(cr, map, width, card, dim);
+    draw_routes(cr, map, width, card, bg, fg, dim, accent);
 }
 
 static void
@@ -2056,7 +2283,7 @@ draw_overlay(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
             int minutes = g_date_time_get_hour(arrival) * 60 + g_date_time_get_minute(arrival);
             g_autofree char *clock = format_clock(minutes, map->clock_12h);
             char eta[96];
-            g_snprintf(eta, sizeof eta, "%d min · Arrive %s", (map->nav.guide.seconds + 59) / 60, clock);
+            g_snprintf(eta, sizeof eta, "%d min - Arrive %s", (map->nav.guide.seconds + 59) / 60, clock);
             center_text(cr, width / 2 + 125, 64, 23, accent, eta);
         }
     } else if (map->sheet) {
