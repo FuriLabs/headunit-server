@@ -13,6 +13,7 @@ typedef struct music Music;
 
 typedef struct {
     cairo_surface_t *art;
+    unsigned art_colors[2];
     gboolean playing;
     gboolean has_progress;
     double progress;

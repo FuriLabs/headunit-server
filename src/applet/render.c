@@ -35,6 +35,50 @@ draw_cover(cairo_t *cr, cairo_surface_t *art, double x, double y, double size)
     cairo_restore(cr);
 }
 
+static void
+art_gradient_stop(cairo_pattern_t *gradient, double offset, unsigned color,
+                  unsigned card, double strength)
+{
+    double r = ((color >> 16) & 255) / 255.0;
+    double g = ((color >> 8) & 255) / 255.0;
+    double b = (color & 255) / 255.0;
+
+    /* Tone down bright covers in dark mode to keep labels readable. */
+    if (card == COLOR_CARD)
+        strength *= 1 - 0.55 * (0.2126 * r + 0.7152 * g + 0.0722 * b);
+
+    r = ((card >> 16) & 255) / 255.0 * (1 - strength) + r * strength;
+    g = ((card >> 8) & 255) / 255.0 * (1 - strength) + g * strength;
+    b = (card & 255) / 255.0 * (1 - strength) + b * strength;
+    cairo_pattern_add_color_stop_rgb(gradient, offset, r, g, b);
+}
+
+static void
+draw_music_background(cairo_t *cr, const shell_state *state,
+                      double x, double y, double w, double h)
+{
+    unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
+    if (!state->info.art) {
+        rounded_rect(cr, x, y, w, h, 32, card);
+        return;
+    }
+
+    /* Span the whole card and retain artwork colour at its far edge. */
+    double strength = state->light ? 0.17 : 0.42;
+    cairo_pattern_t *gradient = cairo_pattern_create_linear(x, y, x + w, y + h);
+    art_gradient_stop(gradient, 0, state->info.art_colors[0], card, strength);
+    art_gradient_stop(gradient, 0.48, state->info.art_colors[1], card, strength * 0.75);
+    art_gradient_stop(gradient, 1, state->info.art_colors[1], card, strength * 0.5);
+
+    cairo_save(cr);
+    rounded_path(cr, x, y, w, h, 32);
+    cairo_set_source(cr, gradient);
+    cairo_fill(cr);
+    cairo_restore(cr);
+
+    cairo_pattern_destroy(gradient);
+}
+
 void
 draw_notification_list(cairo_t *cr, const shell_state *state, const Motion *motion, double rows)
 {
@@ -184,7 +228,7 @@ draw_home_music(cairo_t *cr, const shell_state *state, double expand)
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
     unsigned accent = state->accent;
 
-    text(cr, 888, 60, 24, accent, "Music", TRUE);
+    text(cr, 888, 60, 24, state->info.art ? fg : accent, "Music", TRUE);
     double reveal = MAX(0.0, 2 * expand - 1);
     int label_x = state->info.art ? 1012 - 124 * reveal : 888;
 
@@ -207,7 +251,7 @@ draw_home_music(cairo_t *cr, const shell_state *state, double expand)
     int size = state->info.art ? 26 + 4 * expand : 34 - 4 * expand;
     media_label(cr, label_x, 132 + 250 * expand, size, fg, state->info.title, TRUE);
     media_label(cr, label_x, 184 + 242 * expand, state->info.art ? 22 + 2 * expand : 26 - 2 * expand,
-                accent, state->info.artist, FALSE);
+                state->info.art ? fg : accent, state->info.artist, FALSE);
     media_label(cr, 888, 226 + 246 * expand, 20, dim, state->info.status, FALSE);
 
     draw_progress(cr, state, 888, 244 + 248 * expand, 352);
@@ -225,12 +269,15 @@ draw_sidebar(cairo_t *cr, const shell_state *state, const Motion *motion, double
         return;
     }
 
-    rounded_rect(cr, 1064 - SIDEBAR_WIDTH / 2, 0, SIDEBAR_WIDTH,
-                 384 + (DASHBOARD_HEIGHT - 384) * expand, 32, card);
-    if (*state->call.path)
+    double height = 384 + (DASHBOARD_HEIGHT - 384) * expand;
+    double x = 1064 - SIDEBAR_WIDTH / 2;
+    if (*state->call.path) {
+        rounded_rect(cr, x, 0, SIDEBAR_WIDTH, height, 32, card);
         draw_home_call(cr, state, expand);
-    else
+    } else {
+        draw_music_background(cr, state, x, 0, SIDEBAR_WIDTH, height);
         draw_home_music(cr, state, expand);
+    }
 
     if (expand < 1 && bottom > 384) {
         cairo_save(cr);
@@ -245,15 +292,14 @@ draw_sidebar(cairo_t *cr, const shell_state *state, const Motion *motion, double
 static void
 draw_media(cairo_t *cr, const shell_state *state)
 {
-    unsigned card = state->light ? LIGHT_CARD : COLOR_CARD;
     unsigned button = state->light ? LIGHT_BUTTON : COLOR_BUTTON;
     unsigned fg = state->light ? LIGHT_TEXT : COLOR_TEXT;
     unsigned dim = state->light ? LIGHT_DIM : COLOR_DIM;
     unsigned accent = state->accent;
 
-    rounded_rect(cr, 16, 16, 1248, 608, 32, card);
+    draw_music_background(cr, state, 16, 16, 1248, 608);
     text(cr, 64, 90, 38, fg, "Media", TRUE);
-    rounded_rect(cr, 64, 160, 400, 400, 24, button);
+    rounded_rect(cr, 64, 160, 400, 400, state->info.art ? 40 : 24, button);
     if (state->info.art)
         draw_cover(cr, state->info.art, 64, 160, 400);
     else
