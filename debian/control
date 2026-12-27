@@ -14,6 +14,7 @@ Build-Depends: debhelper-compat (= 13),
                libecal2.0-dev,
                libjson-glib-dev,
                libcairo2-dev,
+               libpango1.0-dev,
                libgdk-pixbuf-2.0-dev,
                libcurl4-openssl-dev,
                libwebp-dev,
@@ -28,4 +29,5 @@ Package: headunit-server
 Architecture: any
 Depends: ${misc:Depends},
          ${shlibs:Depends},
+         fonts-noto-color-emoji,
 Description: Android Auto projection service
