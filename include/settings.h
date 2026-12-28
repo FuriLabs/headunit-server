@@ -8,6 +8,17 @@
 
 #include "shell-private.h"
 
+#include <gio/gio.h>
+
+/**
+ * Open the application settings, including the local preview schema.
+ *
+ * @param key Optional required key, or NULL
+ * @return New settings object, or NULL if the schema or key is unavailable
+ */
+GSettings *
+headunit_settings(const char *key);
+
 /**
  * Load saved headunit preferences and watch the desktop appearance.
  *

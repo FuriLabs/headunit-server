@@ -5,6 +5,7 @@
 
 #include "map.h"
 #include "navigation.h"
+#include "settings.h"
 #include "widgets.h"
 
 #include <gio/gio.h>
@@ -22,6 +23,9 @@
 #define PANEL_WIDTH 580
 #define PANEL_HEIGHT 70
 #define PANEL_ACTION 50
+#define GUIDANCE_PANEL_WIDTH 640
+#define GUIDANCE_PANEL_HEIGHT 78
+#define GUIDANCE_PANEL_ACTION 54
 #define PANEL_INSET 10
 #define PANEL_GAP 8
 #define CONTROL_X 20
@@ -47,8 +51,7 @@
 #define OPTION_ZOOM_Y 108
 #define OPTION_CAMERA_Y 188
 #define OPTION_UNITS_Y 268
-#define OPTION_AVOID_Y 393
-#define OPTION_CREDITS_Y 520
+#define OPTION_CREDITS_Y 393
 #define SHEET_TAB_WIDTH 240
 #define SEARCH_SPACE_WIDTH 300
 #define SEARCH_EXTRA_X 312
@@ -61,6 +64,7 @@
 #define SEARCH_SUBMIT_X 684
 #define OVERVIEW_SAMPLES 2048
 #define RECENTER_ZOOM 16
+#define PERSPECTIVE_ZOOM 17
 #define RECENTER_TIMEOUT (3 * G_TIME_SPAN_SECOND)
 #define RECENTER_SETTLE (150 * G_TIME_SPAN_MILLISECOND)
 #define RECENTER_FINAL_TIMEOUT G_TIME_SPAN_SECOND
@@ -128,6 +132,7 @@ typedef struct {
     cairo_rectangle_int_t action;
     cairo_rectangle_int_t close;
     cairo_rectangle_int_t avoidance;
+    cairo_rectangle_int_t overview;
 } PanelLayout;
 
 typedef struct {
@@ -143,6 +148,10 @@ struct map {
     guint64 revision;
     gboolean started;
     gboolean light;
+    gboolean style_ready;
+    gboolean perspective;
+    gboolean perspective_active;
+    GSettings *settings;
     gboolean fresh;
     gboolean pressed;
     gboolean dragged;
@@ -153,6 +162,7 @@ struct map {
     gint64 recenter_until;
     gint64 recenter_changed_at;
     OrganicMapsCoordinate recenter_target;
+    int recenter_zoom;
     MapMode recenter_mode;
     gboolean recenter_finishing;
     int start_x;
@@ -300,46 +310,58 @@ limit_rect(int width)
 static PanelLayout
 panel_layout(const Map *map, int width)
 {
+    gboolean guidance = map->mode == GUIDANCE;
+    int height = guidance ? GUIDANCE_PANEL_HEIGHT : PANEL_HEIGHT;
+    int size = guidance ? GUIDANCE_PANEL_ACTION : PANEL_ACTION;
     int left = CONTROL_X + CONTROL_WIDTH + ROW_GAP;
     int right = speed_rect(width).x - ROW_GAP;
-    int w = MIN(map->mode == GUIDANCE ? 470 : PANEL_WIDTH, right - left);
+    int w = MIN(guidance ? GUIDANCE_PANEL_WIDTH : PANEL_WIDTH, right - left);
     int x = right - w;
-    int y = row_y();
-    int button_y = y + (PANEL_HEIGHT - PANEL_ACTION) / 2;
+    int y = DASHBOARD_HEIGHT - MAP_MARGIN - height;
+    int button_y = y + (height - size) / 2;
     PanelLayout layout = {
         .body = {
             x,
             y,
             w,
-            PANEL_HEIGHT
+            height
         }
     };
 
     right = x + w - PANEL_INSET;
-    if (map->mode != GUIDANCE) {
+    if (!guidance) {
         layout.close = (cairo_rectangle_int_t) {
-            right - PANEL_ACTION,
+            right - size,
             button_y,
-            PANEL_ACTION,
-            PANEL_ACTION
+            size,
+            size
         };
 
         right = layout.close.x - PANEL_GAP;
     }
 
     layout.action = (cairo_rectangle_int_t) {
-        right - PANEL_ACTION,
+        right - size,
         button_y,
-        PANEL_ACTION,
-        PANEL_ACTION
+        size,
+        size
     };
 
-    if (map->mode == PIN || map->mode == PREVIEW || map->mode == GUIDANCE) {
+    if (map->mode == PIN || map->mode == PREVIEW || guidance) {
         layout.avoidance = (cairo_rectangle_int_t) {
-            layout.action.x - PANEL_GAP - PANEL_ACTION,
+            layout.action.x - PANEL_GAP - size,
             button_y,
-            PANEL_ACTION,
-            PANEL_ACTION
+            size,
+            size
+        };
+    }
+
+    if (guidance) {
+        layout.overview = (cairo_rectangle_int_t) {
+            layout.avoidance.x - PANEL_GAP - size,
+            button_y,
+            size,
+            size
         };
     }
 
@@ -430,7 +452,7 @@ control_at(int x, int y)
 }
 
 static cairo_rectangle_int_t
-overview_rect(void)
+perspective_rect(void)
 {
     cairo_rectangle_int_t rect = control_rect(0);
     rect.y -= CONTROL_STEP;
@@ -571,6 +593,54 @@ refresh_routes(Map *map)
     map->revision++;
 }
 
+static gboolean
+map_style(Map *map, gboolean light, gboolean perspective)
+{
+    if (map->style_ready && map->light == light && map->perspective_active == perspective)
+        return TRUE;
+
+    if (!organicmaps_style(map->engine, !light, perspective, TRUE))
+        return FALSE;
+
+    map->light = light;
+    map->perspective_active = perspective;
+    map->style_ready = TRUE;
+    map->revision++;
+    return TRUE;
+}
+
+static void
+update_view(Map *map, gboolean light)
+{
+    gboolean perspective = map->perspective && map->mode == GUIDANCE && !map->overview &&
+                           (!map->recenter_until || map->perspective_active);
+    map_style(map, light, perspective);
+}
+
+static gboolean
+follow_route(Map *map)
+{
+    map_style(map, map->light, map->perspective);
+    if (organicmaps_follow(map->engine))
+        return TRUE;
+
+    map_style(map, map->light, FALSE);
+    return FALSE;
+}
+
+static void
+set_perspective(Map *map, gboolean perspective)
+{
+    if (map->perspective == perspective)
+        return;
+
+    map->perspective = perspective;
+    if (map->settings)
+        g_settings_set_boolean(map->settings, "map-perspective", perspective);
+
+    map->revision++;
+}
+
 static void
 route_changed(Map *map, gboolean geometry)
 {
@@ -610,7 +680,7 @@ route_changed(Map *map, gboolean geometry)
         if (map->resume_guidance) {
             /* resume following as soon as it is ready. */
             map->resume_guidance = FALSE;
-            if (route.following || organicmaps_follow(map->engine)) {
+            if (route.following || follow_route(map)) {
                 map->centered = TRUE;
                 map->recenter_until = 0;
             } else {
@@ -1099,8 +1169,7 @@ start(Map *map, gboolean light)
     organicmaps_preferences(map->engine, &map->prefs);
     organicmaps_car_avoidances(map->engine, &map->avoid);
     organicmaps_set_auto_zoom(map->engine, map->prefs.auto_zoom);
-    map->light = light;
-    organicmaps_style(map->engine, !light, FALSE, TRUE);
+    map_style(map, light, FALSE);
 }
 
 static void
@@ -1240,10 +1309,6 @@ sheet_tap(Map *map, int x, int y)
             OrganicMapsUnits units = map->prefs.units == OM_METRIC ? OM_IMPERIAL : OM_METRIC;
             if (organicmaps_set_units(map->engine, units))
                 map->prefs.units = units;
-        } else if (y >= OPTION_AVOID_Y && y < OPTION_AVOID_Y + 68) {
-            unsigned mask = map->avoid ^ exclusions[x / 200];
-            if (organicmaps_set_car_avoidances(map->engine, mask))
-                map->avoid = mask;
         }
 
         return;
@@ -1486,14 +1551,16 @@ keyboard(Map *map, int x, int y, int width)
 static void
 recenter(Map *map)
 {
+    int zoom = map->mode == GUIDANCE && map->perspective ? PERSPECTIVE_ZOOM : RECENTER_ZOOM;
     if (!map->located ||
-        !organicmaps_center(map->engine, map->fix.position, RECENTER_ZOOM, TRUE))
+        !organicmaps_center(map->engine, map->fix.position, zoom, TRUE))
         return;
 
     gint64 now = g_get_monotonic_time();
     map->overview = FALSE;
     map->centered = map->mode != GUIDANCE;
     map->recenter_target = map->fix.position;
+    map->recenter_zoom = zoom;
     map->recenter_mode = map->mode;
     map->recenter_changed_at = now;
     map->recenter_until = now + RECENTER_TIMEOUT;
@@ -1508,7 +1575,7 @@ recenter_settled(const Map *map, gint64 now)
         return FALSE;
 
     OrganicMapsCamera camera;
-    if (!organicmaps_camera(map->engine, &camera) || camera.zoom != RECENTER_ZOOM)
+    if (!organicmaps_camera(map->engine, &camera) || camera.zoom != map->recenter_zoom)
         return FALSE;
 
     return organicmaps_distance(camera.center.latitude, camera.center.longitude,
@@ -1534,7 +1601,7 @@ finish_recenter(Map *map, gint64 now)
          * The animation either settled or timed out. Commit the newest GPS
          * position before resuming normal following.
          */
-        if (organicmaps_center(map->engine, map->fix.position, RECENTER_ZOOM, FALSE) && map->mode == GUIDANCE) {
+        if (organicmaps_center(map->engine, map->fix.position, map->recenter_zoom, FALSE) && map->mode == GUIDANCE) {
             map->recenter_target = map->fix.position;
             map->recenter_changed_at = now;
             map->recenter_until = now + RECENTER_FINAL_TIMEOUT;
@@ -1544,9 +1611,26 @@ finish_recenter(Map *map, gint64 now)
     }
 
     map->recenter_until = 0;
-    if (map->mode == GUIDANCE)
+    if (map->mode == GUIDANCE) {
+        update_view(map, map->light);
         map->centered = organicmaps_tracking(map->engine, TRUE);
+    }
     map->revision++;
+}
+
+static void
+toggle_perspective(Map *map)
+{
+    set_perspective(map, !map->perspective);
+
+    if (map->perspective && map->located && map->mode == GUIDANCE) {
+        OrganicMapsCamera camera;
+        if (!map->centered || map->overview ||
+            (organicmaps_camera(map->engine, &camera) && camera.zoom < PERSPECTIVE_ZOOM))
+            recenter(map);
+    }
+
+    update_view(map, map->light);
 }
 
 static double
@@ -1612,7 +1696,7 @@ route_overview(Map *map, int width)
         DASHBOARD_HEIGHT / 2
     };
 
-    if (organicmaps_camera(map->engine, &camera) &&
+    if (!map->perspective_active && organicmaps_camera(map->engine, &camera) &&
         organicmaps_coordinate(map->engine, left, &a) &&
         organicmaps_coordinate(map->engine, right, &b)) {
         double distance = hypot(remainder(b.longitude - a.longitude, 360.0),
@@ -1627,6 +1711,7 @@ route_overview(Map *map, int width)
     };
 
     int zoom_level = (int)CLAMP(floor(scale), 1, 20);
+    map_style(map, map->light, FALSE);
     if (organicmaps_center(map->engine, center, zoom_level, TRUE)) {
         map->recenter_until = 0;
         map->centered = FALSE;
@@ -1662,6 +1747,11 @@ panel(Map *map, int x, int y, int width)
     PanelLayout layout = panel_layout(map, width);
     if (!contains(layout.body, x, y))
         return FALSE;
+
+    if (contains(layout.overview, x, y)) {
+        route_overview(map, width);
+        return TRUE;
+    }
 
     if (contains(layout.avoidance, x, y)) {
         if (avoidance_available(map)) {
@@ -1716,7 +1806,7 @@ panel(Map *map, int x, int y, int width)
         clear_routes(map);
         begin_query(map, TRUE);
     } else if (map->mode == PREVIEW) {
-        if (organicmaps_follow(map->engine)) {
+        if (follow_route(map)) {
             map->overview = FALSE;
             map->mode = GUIDANCE;
             map->recenter_until = 0;
@@ -1766,7 +1856,7 @@ routes_tap(Map *map, int x, int y, int width)
     map->routes_open = FALSE;
     PanelLayout layout = panel_layout(map, width);
     if (contains(layout.action, x, y) || contains(layout.close, x, y) ||
-        contains(layout.avoidance, x, y))
+        contains(layout.avoidance, x, y) || contains(layout.overview, x, y))
         return FALSE;
 
     return TRUE;
@@ -1887,8 +1977,8 @@ tap(Map *map, int x, int y, int width)
         }
     }
 
-    if (map->mode == GUIDANCE && contains(overview_rect(), x, y)) {
-        route_overview(map, width);
+    if (map->mode == GUIDANCE && contains(perspective_rect(), x, y)) {
+        toggle_perspective(map);
         return;
     }
 
@@ -1960,7 +2050,7 @@ static gboolean
 pan_start(const Map *map, int x, int y, int width)
 {
     if (!can_move(map) || control_at(x, y) >= 0 ||
-        (map->mode == GUIDANCE && contains(overview_rect(), x, y)))
+        (map->mode == GUIDANCE && contains(perspective_rect(), x, y)))
         return FALSE;
 
     if (map->mode >= PIN && contains(panel_layout(map, width).body, x, y))
@@ -2146,6 +2236,9 @@ map_new(void)
     Map *map = g_new0(Map, 1);
     map->input = g_async_queue_new_full(g_free);
     map->centered = TRUE;
+    map->settings = headunit_settings("map-perspective");
+    if (map->settings)
+        map->perspective = g_settings_get_boolean(map->settings, "map-perspective");
 
     return map;
 }
@@ -2189,11 +2282,6 @@ map_update(Map *map, const LocationInfo *info, gboolean visible, gboolean light,
         if (visible && map->fresh)
             read_frame(map);
 
-        if (map->light != light) {
-            map->light = light;
-            organicmaps_style(map->engine, !light, FALSE, TRUE);
-        }
-
         location(map, info);
         gint64 now = g_get_monotonic_time();
         if (map->mode == KEYBOARD && map->search_at && now >= map->search_at)
@@ -2223,6 +2311,8 @@ map_update(Map *map, const LocationInfo *info, gboolean visible, gboolean light,
         read_search_results(map);
 
     finish_recenter(map, g_get_monotonic_time());
+    if (map->engine)
+        update_view(map, light);
 
     gint64 now = g_get_monotonic_time();
     if (visible && map->engine && map->coverage_at && now >= map->coverage_at)
@@ -2262,6 +2352,8 @@ map_suspend(Map *map)
 
     *map = (Map) {
         .input = map->input,
+        .settings = map->settings,
+        .perspective = map->perspective,
         .centered = TRUE,
         .revision = map->revision + 1
     };
@@ -2271,6 +2363,7 @@ void
 map_free(Map *map)
 {
     map_suspend(map);
+    g_clear_object(&map->settings);
     g_async_queue_unref(map->input);
     g_free(map);
 }
@@ -2485,7 +2578,7 @@ draw_sheet(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
            unsigned fg, unsigned dim, unsigned accent)
 {
     int left = (width - 800) / 2;
-    rounded_rect(cr, left - 14, 12, 828, 604, 34, card);
+    rounded_rect(cr, left - 14, 12, 828, map->tab == OPTIONS ? OPTION_CREDITS_Y + 60 : 604, 34, card);
     if (map->tab == OPTIONS) {
         text(cr, left + 12, 76, 30, fg, "Options", TRUE);
     } else {
@@ -2507,17 +2600,13 @@ draw_sheet(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
     }, ICON_CLOSE, bg, fg);
 
     if (map->tab == OPTIONS) {
-        button(cr, left, OPTION_ZOOM_Y, 800, map->prefs.auto_zoom ? "Automatic zoom on" : "Automatic zoom off", bg, fg);
+        button(cr, left, OPTION_ZOOM_Y, 800,
+               map->prefs.auto_zoom ? "Automatic zoom on" : "Automatic zoom off", bg, fg);
         button(cr, left, OPTION_CAMERA_Y, 800, map->prefs.speed_mode == OM_SPEED_NEVER ?
                "Camera warnings off" : map->prefs.speed_mode == OM_SPEED_AUTO ?
                "Camera warnings automatic" : "Camera warnings on", bg, fg);
         button(cr, left, OPTION_UNITS_Y, 800, map->prefs.units == OM_IMPERIAL ?
                "Units: Imperial (mph, mi)" : "Units: Metric (km/h, km)", bg, fg);
-        text(cr, left + 8, OPTION_AVOID_Y - 18, 24, fg, "Avoid on new routes", TRUE);
-        for (int i = 0; i < 4; i++) {
-            gboolean active = map->avoid & exclusions[i];
-            button(cr, left + i * 200, OPTION_AVOID_Y, 194, roads[i], active ? accent : bg, active ? card : fg);
-        }
 
         text(cr, left + 8, OPTION_CREDITS_Y - 15, 24, fg, "Credits", TRUE);
         rounded_rect(cr, left, OPTION_CREDITS_Y, 394, 50, 20, bg);
@@ -2801,7 +2890,9 @@ draw_panel(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
     cairo_rectangle_int_t rect = layout.body;
     rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 27, card);
     int tx = rect.x + 18;
-    int text_right = layout.avoidance.width ? layout.avoidance.x : layout.action.x;
+    int text_right = layout.overview.width ? layout.overview.x :
+                     layout.avoidance.width ? layout.avoidance.x : layout.action.x;
+    int text_y = rect.y + (rect.height - PANEL_HEIGHT) / 2;
     int text_width = text_right - PANEL_INSET - tx;
 
     if (selectable) {
@@ -2811,11 +2902,14 @@ draw_panel(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
     }
 
     if (map->mode == GUIDANCE && (map->status[0] || title != heading)) {
-        label(cr, tx, rect.y + 43, text_width, 21, fg, subtitle);
+        label(cr, tx, text_y + 43, text_width, 21, fg, subtitle);
     } else {
-        label(cr, tx, rect.y + 29, text_width, map->mode == GUIDANCE ? 25 : 23, fg, title);
-        label(cr, tx, rect.y + 53, text_width, 19, dim, subtitle);
+        label(cr, tx, text_y + 29, text_width, map->mode == GUIDANCE ? 27 : 23, fg, title);
+        label(cr, tx, text_y + 53, text_width, map->mode == GUIDANCE ? 21 : 19, dim, subtitle);
     }
+
+    if (layout.overview.width)
+        symbol_button(cr, layout.overview, ICON_OVERVIEW, bg, map->overview ? accent : fg);
 
     if (layout.avoidance.width) {
         unsigned color = !avoidance_available(map) ? dim : (map->avoid || map->avoid_open) ? accent : fg;
@@ -3039,8 +3133,12 @@ draw_controls(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg
                map->camera.exceeded ? 0xffffff : 0x161616);
     }
 
-    if (map->mode == GUIDANCE)
-        symbol_button(cr, overview_rect(), ICON_OVERVIEW, card, map->overview ? accent : fg);
+    if (map->mode == GUIDANCE) {
+        cairo_rectangle_int_t rect = perspective_rect();
+        rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, rect.width / 2.0, card);
+        center_text(cr, rect.x + rect.width / 2, rect.y + rect.height / 2, 24,
+                    map->perspective ? accent : fg, map->perspective ? "3D" : "2D");
+    }
 
     for (int i = 0; i < 3; i++) {
         int icon = i == 0 ? ICON_PLUS : i == 1 ? ICON_MINUS :

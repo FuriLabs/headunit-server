@@ -54,8 +54,8 @@ accent_color(const char *name, gboolean light)
     return light ? LIGHT_ACCENT : COLOR_ACCENT;
 }
 
-static GSettings *
-headunit_settings(void)
+GSettings *
+headunit_settings(const char *key)
 {
     GSettingsSchemaSource *source = g_settings_schema_source_get_default();
     g_autoptr(GSettingsSchemaSource) local = NULL;
@@ -73,7 +73,8 @@ headunit_settings(void)
         return NULL;
 
     g_autoptr(GSettingsSchema) schema = g_settings_schema_source_lookup(source, "io.furios.headunit", TRUE);
-    return schema ? g_settings_new_full(schema, NULL, NULL) : NULL;
+    return schema && (!key || g_settings_schema_has_key(schema, key)) ?
+           g_settings_new_full(schema, NULL, NULL) : NULL;
 }
 
 static GSettings *
@@ -259,7 +260,7 @@ settings_init(shell_state *state)
     prefs->version = system_version();
     state->system_wallpaper = TRUE;
     state->system_accent = TRUE;
-    prefs->app = headunit_settings();
+    prefs->app = headunit_settings(NULL);
     if (!prefs->app)
         g_warning("Missing io.furios.headunit schema, settings will only apply to this session");
 

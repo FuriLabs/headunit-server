@@ -22,6 +22,10 @@
       <default>false</default>
       <summary>Hide message text in notifications</summary>
     </key>
+    <key name="map-perspective" type="b">
+      <default>false</default>
+      <summary>Use the 3D perspective camera during map guidance</summary>
+    </key>
     <key name="right-hand-drive" type="b">
       <default>false</default>
       <summary>Show the map on the right and the sidebar on the left</summary>
