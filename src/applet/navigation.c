@@ -372,12 +372,12 @@ navigation_draw(cairo_t *cr, const Navigation *nav, OrganicMapsUnits units, int 
 
     if (nav->offset) {
         rounded_rect(cr, left, 520, 240, 70, 25, bg);
-        center_text(cr, left + 120, 555, 24, fg, "Previous");
+        center_text(cr, left + 120, 555, 24, fg, "<");
     }
 
     if (nav->first + nav->offset + nav->rows < nav->count) {
         rounded_rect(cr, left + 560, 520, 240, 70, 25, bg);
-        center_text(cr, left + 680, 555, 24, fg, "Next");
+        center_text(cr, left + 680, 555, 24, fg, ">");
     }
 
     char range[64];
