@@ -84,7 +84,8 @@ enum {
     ICON_WAIT,
     ICON_BACKSPACE,
     ICON_OVERVIEW,
-    ICON_FAVOURITE
+    ICON_FAVOURITE,
+    ICON_HISTORY
 };
 
 typedef enum {
@@ -209,6 +210,12 @@ static const char *tabs[] = {
     "History",
     "Bookmarks",
     "Favourites"
+};
+
+static const int tab_icons[] = {
+    ICON_HISTORY,
+    ICON_BOOKMARK,
+    ICON_FAVOURITE
 };
 
 static const char keys[] = "1234567890QWERTYUIOPASDFGHJKL-ZXCVBNM.,'";
@@ -1986,6 +1993,14 @@ map_symbol(cairo_t *cr, int x, int y, int icon, unsigned bg, unsigned fg)
             cairo_line_to(cr, 8, 0);
             cairo_line_to(cr, 8, -8);
         }
+    } else if (icon == ICON_HISTORY) {
+        cairo_arc(cr, 0, 0, 16, -G_PI * 0.875, G_PI * 0.8);
+        cairo_move_to(cr, -15, -16);
+        cairo_line_to(cr, -15, -6);
+        cairo_line_to(cr, -5, -6);
+        cairo_move_to(cr, 0, -8);
+        cairo_line_to(cr, 0, 0);
+        cairo_line_to(cr, 7, 4);
     } else if (icon == ICON_BOOKMARK) {
         cairo_move_to(cr, -12, -16);
         cairo_line_to(cr, 12, -16);
@@ -2111,11 +2126,7 @@ draw_sheet(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
             unsigned tab_fg = map->tab == i ? card : fg;
             int center = x + (SHEET_TAB_WIDTH - 8) / 2;
             rounded_rect(cr, x, 32, SHEET_TAB_WIDTH - 8, 68, 24, tab_bg);
-            if (i == HISTORY)
-                center_text(cr, center, 66, 22, tab_fg, tabs[i]);
-            else
-                map_symbol(cr, center, 66, i == BOOKMARKS ? ICON_BOOKMARK : ICON_FAVOURITE,
-                           tab_bg, tab_fg);
+            map_symbol(cr, center, 66, tab_icons[i], tab_bg, tab_fg);
         }
     }
 
@@ -2166,7 +2177,7 @@ draw_sheet(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
     if (map->offset)
         button(cr, left, 520, 200, "Previous", bg, fg);
     if (map->total && map->tab == HISTORY)
-        button(cr, left + 240, 520, 320, "Clear history", bg, fg);
+        button(cr, left + 240, 520, 320, "Clear", bg, fg);
     if (map->offset + ROWS < map->total)
         button(cr, left + 600, 520, 200, "Next", bg, fg);
 }
