@@ -6,7 +6,7 @@
 #ifndef ANIMATION_H
 #define ANIMATION_H
 
-#include "shell-private.h"
+#include "applet/shell-private.h"
 
 /**
  * Compose the current frame and advance active transitions.

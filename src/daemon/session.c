@@ -5,10 +5,10 @@
 
 #define _POSIX_C_SOURCE 200809L
 
-#include "audio.h"
-#include "overdrive.h"
-#include "session.h"
-#include "usb.h"
+#include "daemon/audio.h"
+#include "daemon/overdrive.h"
+#include "daemon/session.h"
+#include "daemon/usb.h"
 
 struct session {
     Shell *shell;

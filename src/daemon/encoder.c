@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "encoder.h"
+#include "daemon/encoder.h"
 
 #include <wels/codec_api.h>
 

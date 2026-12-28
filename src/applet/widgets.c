@@ -3,8 +3,8 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "widgets.h"
-#include "settings.h"
+#include "applet/widgets.h"
+#include "applet/settings.h"
 
 #include <pango/pangocairo.h>
 

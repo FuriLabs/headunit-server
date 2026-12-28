@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "preview.h"
+#include "daemon/preview.h"
 
 #include <SDL.h>
 

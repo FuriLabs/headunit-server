@@ -3,8 +3,8 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "animation.h"
-#include "settings.h"
+#include "applet/animation.h"
+#include "applet/settings.h"
 
 #include <math.h>
 

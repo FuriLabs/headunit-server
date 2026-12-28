@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "overdrive.h"
+#include "daemon/overdrive.h"
 
 #define POWER_PROFILES_NAME "org.freedesktop.UPower.PowerProfiles"
 #define POWER_PROFILES_PATH "/org/freedesktop/UPower/PowerProfiles"

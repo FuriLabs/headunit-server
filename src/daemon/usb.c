@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "usb.h"
+#include "daemon/usb.h"
 
 #include <fcntl.h>
 

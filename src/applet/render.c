@@ -3,8 +3,8 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "widgets.h"
-#include "settings.h"
+#include "applet/widgets.h"
+#include "applet/settings.h"
 
 static void
 media_label(cairo_t *cr, int x, int y, int size, unsigned color,

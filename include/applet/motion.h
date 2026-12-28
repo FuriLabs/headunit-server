@@ -6,7 +6,7 @@
 #ifndef MOTION_H
 #define MOTION_H
 
-#include "location.h"
+#include "daemon/location.h"
 
 #include <cairo.h>
 

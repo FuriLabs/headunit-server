@@ -3,9 +3,9 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "weather.h"
+#include "applet/weather.h"
 
-#include "location.h"
+#include "daemon/location.h"
 #include <libgweather/gweather.h>
 
 #define REFRESH_INTERVAL_SECONDS (15 * 60)

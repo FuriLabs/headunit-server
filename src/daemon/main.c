@@ -5,11 +5,11 @@
 
 #define _POSIX_C_SOURCE 200809L
 
-#include "encoder.h"
-#include "overdrive.h"
-#include "preview.h"
-#include "session.h"
-#include "shell.h"
+#include "daemon/encoder.h"
+#include "daemon/overdrive.h"
+#include "daemon/preview.h"
+#include "daemon/session.h"
+#include "applet/shell.h"
 
 static volatile sig_atomic_t stopping;
 

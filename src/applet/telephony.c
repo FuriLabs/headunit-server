@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "telephony.h"
+#include "applet/telephony.h"
 
 #include <gio/gio.h>
 #include <json-glib/json-glib.h>

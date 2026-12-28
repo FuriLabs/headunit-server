@@ -3,8 +3,8 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "animation.h"
-#include "widgets.h"
+#include "applet/animation.h"
+#include "applet/widgets.h"
 
 static double
 progress(gint64 now, gint64 start, int milliseconds)

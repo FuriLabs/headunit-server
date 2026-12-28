@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "notifications.h"
+#include "applet/notifications.h"
 
 #include <gio/gio.h>
 

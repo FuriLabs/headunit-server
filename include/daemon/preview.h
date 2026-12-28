@@ -7,7 +7,7 @@
 #define PREVIEW_H
 
 #include <glib.h>
-#include "shell.h"
+#include "applet/shell.h"
 
 typedef struct preview Preview;
 

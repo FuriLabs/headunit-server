@@ -3,8 +3,8 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "navigation.h"
-#include "widgets.h"
+#include "applet/navigation.h"
+#include "applet/widgets.h"
 
 #include <math.h>
 

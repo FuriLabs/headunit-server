@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "audio.h"
+#include "daemon/audio.h"
 
 #include <glib.h>
 #include <pulse/glib-mainloop.h>

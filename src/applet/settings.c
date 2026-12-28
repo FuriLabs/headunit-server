@@ -3,8 +3,8 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "settings.h"
-#include "widgets.h"
+#include "applet/settings.h"
+#include "applet/widgets.h"
 
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <webp/decode.h>

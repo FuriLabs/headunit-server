@@ -3,10 +3,10 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "map.h"
-#include "navigation.h"
-#include "settings.h"
-#include "widgets.h"
+#include "applet/map.h"
+#include "applet/navigation.h"
+#include "applet/settings.h"
+#include "applet/widgets.h"
 
 #include <gio/gio.h>
 #include <math.h>

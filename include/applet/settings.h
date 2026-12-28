@@ -6,7 +6,7 @@
 #ifndef SETTINGS_H
 #define SETTINGS_H
 
-#include "shell-private.h"
+#include "applet/shell-private.h"
 
 #include <gio/gio.h>
 

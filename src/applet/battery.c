@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "battery.h"
+#include "applet/battery.h"
 
 #include <gio/gio.h>
 #include <math.h>

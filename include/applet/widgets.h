@@ -6,7 +6,7 @@
 #ifndef WIDGETS_H
 #define WIDGETS_H
 
-#include "shell-private.h"
+#include "applet/shell-private.h"
 
 /**
  * Format a local time using the desktop clock preference.

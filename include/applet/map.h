@@ -6,8 +6,8 @@
 #ifndef MAP_H
 #define MAP_H
 
-#include "location.h"
-#include "shell.h"
+#include "daemon/location.h"
+#include "applet/shell.h"
 
 typedef struct map Map;
 

@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "calendar.h"
+#include "applet/calendar.h"
 
 #define LIBICAL_GLIB_UNSTABLE_API 1
 #include <libecal/libecal.h>

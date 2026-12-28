@@ -7,7 +7,7 @@
 #define SESSION_H
 
 #include <glib.h>
-#include "shell.h"
+#include "applet/shell.h"
 
 typedef struct session Session;
 

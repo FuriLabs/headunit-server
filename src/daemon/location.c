@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Bardia Moshiri <bardia@furilabs.com>
  */
 
-#include "location.h"
+#include "daemon/location.h"
 
 #include <geoclue.h>
 #include <math.h>

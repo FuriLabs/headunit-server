@@ -6,16 +6,16 @@
 #ifndef SHELL_PRIVATE_H
 #define SHELL_PRIVATE_H
 
-#include "shell.h"
-#include "battery.h"
-#include "calendar.h"
-#include "location.h"
-#include "motion.h"
-#include "map.h"
-#include "music.h"
-#include "telephony.h"
-#include "notifications.h"
-#include "weather.h"
+#include "applet/shell.h"
+#include "applet/battery.h"
+#include "applet/calendar.h"
+#include "daemon/location.h"
+#include "applet/motion.h"
+#include "applet/map.h"
+#include "applet/music.h"
+#include "applet/telephony.h"
+#include "applet/notifications.h"
+#include "applet/weather.h"
 
 #include <glib.h>
 
