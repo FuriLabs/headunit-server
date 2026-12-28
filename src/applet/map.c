@@ -10,8 +10,14 @@
 #include <gio/gio.h>
 #include <math.h>
 
-#define RESULTS 5
 #define ROWS 4
+#define SEARCH_RESULTS 60
+#define SEARCH_PREVIEW_LIMIT 10
+#define SEARCH_PREVIEWS 3
+#define SEARCH_ROWS 4
+#define SEARCH_DELAY (250 * G_TIME_SPAN_MILLISECOND)
+#define SEARCH_RADIUS 30000
+#define SEARCH_VIEW_RADIUS 5000
 
 #define PANEL_WIDTH 580
 #define PANEL_HEIGHT 70
@@ -44,7 +50,13 @@
 #define OPTION_AVOID_Y 393
 #define OPTION_CREDITS_Y 520
 #define SHEET_TAB_WIDTH 240
-#define SEARCH_SPACE_WIDTH 548
+#define SEARCH_SPACE_WIDTH 300
+#define SEARCH_EXTRA_X 312
+#define SEARCH_EXTRA_STEP 80
+#define SEARCH_EXTRA_WIDTH 72
+#define SEARCH_ROW_Y 120
+#define SEARCH_ROW_STEP 94
+#define SEARCH_FOOTER_Y 520
 #define SEARCH_BACKSPACE_X 568
 #define SEARCH_SUBMIT_X 684
 #define OVERVIEW_SAMPLES 2048
@@ -149,7 +161,12 @@ struct map {
     int last_y;
     OrganicMapsFix fix;
     OrganicMapsPlace destination;
-    OrganicMapsPlace places[RESULTS];
+    OrganicMapsPlace places[SEARCH_RESULTS];
+    OrganicMapsSuggestion completions[SEARCH_PREVIEWS];
+    int search_offset;
+    gboolean search_stale;
+    gboolean search_dirty;
+    gboolean search_building_only;
     gboolean choosing_start;
     gboolean manual;
     gboolean searching;
@@ -193,7 +210,6 @@ struct map {
     int tab;
     int rows;
     int count;
-    char locale[3];
     char query[512];
     char status[160];
     char failure[160];
@@ -232,6 +248,7 @@ static const int tab_icons[] = {
 };
 
 static const char keys[] = "1234567890QWERTYUIOPASDFGHJKL-ZXCVBNM.,'";
+static const char extra_keys[] = "+/#";
 
 static gboolean
 contains(cairo_rectangle_int_t rect, int x, int y)
@@ -854,6 +871,154 @@ check_coverage(Map *map, gint64 now)
 }
 
 static void
+cancel_search(Map *map)
+{
+    if (map->searching)
+        organicmaps_cancel_search(map->engine);
+
+    map->searching = FALSE;
+    map->failed = FALSE;
+    map->search_at = 0;
+    map->search_dirty = FALSE;
+}
+
+static void
+clear_search_results(Map *map)
+{
+    map->search_stale = FALSE;
+    map->search_building_only = FALSE;
+    map->search_offset = 0;
+    map->suggestions = 0;
+    map->count = 0;
+}
+
+static void
+cancel_query(Map *map)
+{
+    cancel_search(map);
+    clear_search_results(map);
+}
+
+static void
+begin_query(Map *map, gboolean start)
+{
+    cancel_query(map);
+    map->choosing_start = start;
+    map->query[0] = 0;
+    map->mode = KEYBOARD;
+}
+
+static gboolean
+search_area(Map *map, OrganicMapsSearchOptions *options)
+{
+    OrganicMapsCamera camera;
+    options->radius = SEARCH_RADIUS;
+    if (map->choosing_start) {
+        options->position = map->destination.position;
+        return TRUE;
+    }
+
+    /* A manually explored map should rank results near the viewport */
+    if ((!map->centered || !map->located) && organicmaps_camera(map->engine, &camera)) {
+        options->position = camera.center;
+        options->radius = SEARCH_VIEW_RADIUS;
+        return TRUE;
+    }
+
+    if (map->located) {
+        options->position = map->fix.position;
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+static void
+schedule_search(Map *map)
+{
+    cancel_search(map);
+    g_autofree char *query = g_strdup(map->query);
+    if (*g_strstrip(query)) {
+        /* Keep the old previews visible but do not allow selecting an outdated match. */
+        map->search_stale = TRUE;
+        map->search_at = g_get_monotonic_time() + SEARCH_DELAY;
+    } else {
+        clear_search_results(map);
+    }
+}
+
+static void
+search(Map *map, gboolean submit)
+{
+    cancel_search(map);
+    g_autofree char *query = g_strdup(map->query);
+    if (!*g_strstrip(query)) {
+        clear_search_results(map);
+        return;
+    }
+
+    if (submit)
+        map->mode = PLACES;
+
+    map->search_offset = 0;
+    OrganicMapsSearchOptions options = {
+        .limit = submit ? SEARCH_RESULTS : SEARCH_PREVIEW_LIMIT,
+        .flags = submit ? 0 : OM_SEARCH_AUTOCOMPLETE
+    };
+
+    if (!search_area(map, &options)) {
+        clear_search_results(map);
+        map->failed = TRUE;
+        map->revision++;
+        return;
+    }
+
+    map->search_stale = TRUE;
+    map->searching = organicmaps_search(map->engine, map->query, NULL, &options);
+    map->failed = !map->searching;
+    if (map->failed)
+        clear_search_results(map);
+    else if (submit)
+        organicmaps_history_add(map->engine, NULL, map->query);
+
+    map->revision++;
+}
+
+static void
+read_search_results(Map *map)
+{
+    map->search_dirty = FALSE;
+
+    OrganicMapsPlace places[SEARCH_RESULTS];
+    OrganicMapsSuggestion completions[SEARCH_PREVIEWS];
+    OrganicMapsSearchStatus status;
+    size_t limit = map->mode == KEYBOARD ? SEARCH_PREVIEWS : SEARCH_RESULTS;
+    if (!organicmaps_results(map->engine, places, limit, completions, SEARCH_PREVIEWS, &status)) {
+        map->searching = FALSE;
+        map->failed = TRUE;
+        clear_search_results(map);
+        map->revision++;
+        return;
+    }
+
+    if (map->search_stale && !status.count && !status.suggestions && !status.done)
+        return;
+
+    if (map->search_stale)
+        clear_search_results(map);
+
+    map->count = status.count;
+    map->suggestions = map->mode == KEYBOARD || !map->count ? status.suggestions : 0;
+    memcpy(map->places, places, map->count * sizeof places[0]);
+    memcpy(map->completions, completions, map->suggestions * sizeof completions[0]);
+    map->search_offset = MIN(map->search_offset, MAX(0, map->count - 1) / SEARCH_ROWS * SEARCH_ROWS);
+    map->search_building_only = status.building_only;
+    map->failed = status.failed;
+    map->searching = !status.done;
+    map->revision++;
+}
+
+static void
 changed(OrganicMapsEngine *engine, unsigned events, void *data)
 {
     Map *map = data;
@@ -881,55 +1046,8 @@ changed(OrganicMapsEngine *engine, unsigned events, void *data)
     if (events & OM_EVENT_FRAME)
         map->fresh = TRUE;
 
-    if ((events & OM_EVENT_SEARCH) && map->searching) {
-        size_t count;
-        int done;
-        if (organicmaps_results(engine, &count, &done)) {
-            map->count = 0;
-            map->suggestions = 0;
-            /* Show suggestions first when typing then fill the other slots with places. */
-            if (map->mode == KEYBOARD) {
-                for (int i = 0; i < 2; i++) {
-                    OrganicMapsPlace *item = &map->places[i];
-                    *item = (OrganicMapsPlace) { 0 };
-                    if (!organicmaps_suggestion(engine, i, item->name, sizeof item->name) ||
-                        !item->name[0])
-                        break;
-
-                    g_strstrip(item->name);
-                    if (!item->name[0])
-                        break;
-
-                    map->suggestions++;
-                    map->count++;
-                }
-            }
-
-            for (size_t i = 0; i < count && map->count < RESULTS; i++) {
-                OrganicMapsPlace *item = &map->places[map->count];
-                if (!organicmaps_place(engine, i, item))
-                    continue;
-
-                gboolean duplicate = FALSE;
-                if (map->mode == KEYBOARD) {
-                    for (int j = 0; j < map->count; j++) {
-                        if (!g_ascii_strcasecmp(item->name, map->places[j].name)) {
-                            duplicate = TRUE;
-                            break;
-                        }
-                    }
-                }
-
-                if (!duplicate)
-                    map->count++;
-            }
-
-            if (done)
-                map->searching = FALSE;
-
-            map->revision++;
-        }
-    }
+    if ((events & OM_EVENT_SEARCH) && map->searching)
+        map->search_dirty = TRUE;
 
     if (events & (OM_EVENT_ROUTE | OM_EVENT_GUIDANCE))
         route_changed(map, events & OM_EVENT_ROUTE);
@@ -1053,60 +1171,6 @@ pin(Map *map, const OrganicMapsPlace *place)
     map->mode = PIN;
     organicmaps_marker(map->engine, &place->position);
     organicmaps_center(map->engine, place->position, 16, TRUE);
-}
-
-static void
-cancel_query(Map *map)
-{
-    if (map->searching)
-        organicmaps_cancel_search(map->engine);
-
-    map->searching = FALSE;
-    map->failed = FALSE;
-    map->search_at = 0;
-    map->suggestions = 0;
-    map->count = 0;
-}
-
-static void
-begin_query(Map *map, gboolean start)
-{
-    cancel_query(map);
-    map->choosing_start = start;
-    map->query[0] = 0;
-    map->mode = KEYBOARD;
-}
-
-static void
-search(Map *map, gboolean submit)
-{
-    cancel_query(map);
-    g_autofree char *query = g_strdup(map->query);
-    if (!*g_strstrip(query))
-        return;
-
-    OrganicMapsCamera camera;
-    OrganicMapsCoordinate center = map->fix.position;
-    if (map->choosing_start)
-        center = map->destination.position;
-    else if (!map->located && organicmaps_camera(map->engine, &camera))
-        center = camera.center;
-
-    const char *language = g_get_language_names()[0];
-    g_strlcpy(map->locale, strlen(language) >= 2 ? language : "en", sizeof map->locale);
-
-    /* A trailing space marks the last search token as complete for Organic Maps. */
-    g_autofree char *term = submit ? g_strconcat(query, " ", NULL) : NULL;
-    map->searching = organicmaps_search(map->engine, term ? term : map->query, map->locale, center, 30000, FALSE);
-    map->failed = !map->searching;
-
-    if (submit) {
-        map->mode = PLACES;
-        if (map->searching)
-            organicmaps_history_add(map->engine, map->locale, query);
-    }
-
-    map->revision++;
 }
 
 static void
@@ -1250,6 +1314,63 @@ choose(Map *map, const OrganicMapsPlace *place)
         pin(map, place);
 }
 
+static int
+preview_completions(const Map *map)
+{
+    return MIN(map->suggestions, SEARCH_PREVIEWS - MIN(map->count, SEARCH_PREVIEWS - 1));
+}
+
+static int
+preview_count(const Map *map)
+{
+    return MIN(SEARCH_PREVIEWS, map->count + preview_completions(map));
+}
+
+static cairo_rectangle_int_t
+preview_rect(int index)
+{
+    return (cairo_rectangle_int_t) { index * 268 + 2, 115, 258, 64 };
+}
+
+static cairo_rectangle_int_t
+search_row(int index)
+{
+    return (cairo_rectangle_int_t) { 0, SEARCH_ROW_Y + index * SEARCH_ROW_STEP, 800, 86 };
+}
+
+static cairo_rectangle_int_t
+search_key(int index)
+{
+    return (cairo_rectangle_int_t) { (index % 10) * 80 + 4, 196 + index / 10 * 80, 72, 68 };
+}
+
+static cairo_rectangle_int_t
+extra_key(int index)
+{
+    return (cairo_rectangle_int_t) {
+        SEARCH_EXTRA_X + index * SEARCH_EXTRA_STEP, SEARCH_FOOTER_Y, SEARCH_EXTRA_WIDTH, 68
+    };
+}
+
+static void
+complete_query(Map *map, int index)
+{
+    g_strlcpy(map->query, map->completions[index].query, sizeof map->query);
+    map->mode = KEYBOARD;
+    schedule_search(map);
+}
+
+static void
+select_place(Map *map, int index)
+{
+    OrganicMapsPlace place = map->places[index];
+    if (map->mode == KEYBOARD)
+        organicmaps_history_add(map->engine, NULL, map->query);
+
+    cancel_query(map);
+    choose(map, &place);
+}
+
 static void
 keyboard(Map *map, int x, int y, int width)
 {
@@ -1257,61 +1378,109 @@ keyboard(Map *map, int x, int y, int width)
     if (x < 0 || x >= 800)
         return;
 
-    if (y < 106 && x >= 710) {
+    if (contains((cairo_rectangle_int_t) { 716, 32, 80, 68 }, x, y)) {
         cancel_query(map);
         map->mode = map->choosing_start ? PIN : BROWSE;
         map->choosing_start = FALSE;
         return;
     }
 
-    if (map->mode != KEYBOARD || (y >= 106 && y < 190)) {
-        int row = map->mode == KEYBOARD ? x / 268 : (y - 120) / 94;
-        if (y >= (map->mode == KEYBOARD ? 106 : 120) && row < map->count) {
-            OrganicMapsPlace place = map->places[row];
-            if (row < map->suggestions) {
-                g_strlcpy(map->query, place.name, sizeof map->query);
-                search(map, TRUE);
-            } else {
-                if (map->mode == KEYBOARD)
-                    organicmaps_history_add(map->engine, map->locale, place.name);
-
-                cancel_query(map);
-                choose(map, &place);
-            }
-        } else if (map->mode != KEYBOARD) {
-            cancel_query(map);
+    if (map->mode == PLACES) {
+        if (contains((cairo_rectangle_int_t) { 0, 28, 702, 78 }, x, y)) {
             map->mode = KEYBOARD;
-            map->search_at = g_get_monotonic_time() + 160000;
+            schedule_search(map);
+            return;
+        }
+
+        if (map->search_stale)
+            return;
+
+        if (contains((cairo_rectangle_int_t) { 0, SEARCH_FOOTER_Y, 160, 68 }, x, y)) {
+            if (map->search_offset)
+                map->search_offset -= SEARCH_ROWS;
+            return;
+        }
+
+        if (contains((cairo_rectangle_int_t) { 640, SEARCH_FOOTER_Y, 160, 68 }, x, y)) {
+            if (map->search_offset + SEARCH_ROWS < map->count)
+                map->search_offset += SEARCH_ROWS;
+            return;
+        }
+
+        for (int i = 0; i < SEARCH_ROWS; i++) {
+            if (!contains(search_row(i), x, y))
+                continue;
+
+            int index = map->search_offset + i;
+            if (index < map->count) {
+                select_place(map, index);
+                return;
+            }
+
+            if (!map->count && i < map->suggestions) {
+                complete_query(map, i);
+                return;
+            }
+
+            break;
+        }
+
+        if (!map->count && !map->suggestions && !map->searching &&
+            y >= 190 && y < SEARCH_FOOTER_Y) {
+            map->mode = KEYBOARD;
+            schedule_search(map);
         }
 
         return;
     }
+
+    if (y < 190) {
+        if (!map->search_stale) {
+            int completions = preview_completions(map);
+            for (int i = 0; i < preview_count(map); i++) {
+                if (!contains(preview_rect(i), x, y))
+                    continue;
+
+                if (i < completions)
+                    complete_query(map, i);
+                else
+                    select_place(map, i - completions);
+                break;
+            }
+        }
+        return;
+    }
+
+    char key = 0;
+    for (size_t i = 0; i < sizeof keys - 1; i++)
+        if (contains(search_key(i), x, y))
+            key = keys[i];
+
+    for (size_t i = 0; i < sizeof extra_keys - 1; i++)
+        if (contains(extra_key(i), x, y))
+            key = extra_keys[i];
 
     size_t n = strlen(map->query);
-    if (y >= 190 && y < 510 && n + 1 < sizeof map->query) {
-        map->query[n] = keys[(y - 190) / 80 * 10 + x / 80];
-        map->query[n + 1] = 0;
-    } else if (y >= 520 && y < 588) {
-        if (x >= 4 && x < 4 + SEARCH_SPACE_WIDTH) {
-            if (n && n + 1 < sizeof map->query)
-                g_strlcat(map->query, " ", sizeof map->query);
-        } else if (x >= SEARCH_BACKSPACE_X && x < SEARCH_SUBMIT_X - 12) {
-            if (n)
-                *g_utf8_find_prev_char(map->query, map->query + n) = 0;
-        } else if (x >= SEARCH_SUBMIT_X && x < 796) {
-            search(map, TRUE);
+    if (contains((cairo_rectangle_int_t) { 4, SEARCH_FOOTER_Y, SEARCH_SPACE_WIDTH, 68 }, x, y)) {
+        if (n && map->query[n - 1] != ' ')
+            key = ' ';
+    } else if (contains((cairo_rectangle_int_t) { SEARCH_BACKSPACE_X, SEARCH_FOOTER_Y, 104, 68 }, x, y)) {
+        if (!n)
             return;
-        } else {
-            return;
-        }
-    } else {
+
+        *g_utf8_find_prev_char(map->query, map->query + n) = 0;
+        schedule_search(map);
+        return;
+    } else if (contains((cairo_rectangle_int_t) { SEARCH_SUBMIT_X, SEARCH_FOOTER_Y, 112, 68 }, x, y)) {
+        search(map, TRUE);
         return;
     }
 
-    /* Wait a bit between keystrokes before starting another search. */
-    cancel_query(map);
-    if (map->query[0])
-        map->search_at = g_get_monotonic_time() + 160000;
+    if (key && n + 1 < sizeof map->query) {
+        map->query[n] = key;
+        map->query[n + 1] = 0;
+        schedule_search(map);
+    }
 }
 
 static void
@@ -2050,6 +2219,9 @@ map_update(Map *map, const LocationInfo *info, gboolean visible, gboolean light,
         }
     }
 
+    if (map->engine && map->searching && map->search_dirty && !map->pressed)
+        read_search_results(map);
+
     finish_recenter(map, g_get_monotonic_time());
 
     gint64 now = g_get_monotonic_time();
@@ -2386,10 +2558,29 @@ draw_search(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
     int left = (width - 800) / 2;
     rounded_rect(cr, left - 14, 12, 828, 604, 34, card);
     rounded_rect(cr, left, 28, 702, 78, 32, bg);
-    glong length = g_utf8_strlen(map->query, -1);
-    const char *input = length > 27 ? g_utf8_offset_to_pointer(map->query, length - 27) : map->query;
+
+    /* Keep the end of a long query visible while typing an address. */
+    const char *input = map->query;
+    g_autofree char *shortened = NULL;
+    if (*input) {
+        cairo_save(cr);
+        cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, 27);
+        cairo_text_extents_t ext;
+        cairo_text_extents(cr, input, &ext);
+        while ((ext.x_advance > 650 || ext.x_bearing + ext.width > 650) && *input) {
+            input = g_utf8_next_char(input);
+            g_free(shortened);
+            shortened = g_strconcat("...", input, NULL);
+            cairo_text_extents(cr, shortened, &ext);
+        }
+        cairo_restore(cr);
+    }
+
     const char *hint = map->choosing_start ? "Search for a starting point" : "Search for a destination";
-    label(cr, left + 24, 78, 650, 27, length ? fg : dim, length ? input : hint);
+    label(cr, left + 24, 78, 650, 27, *map->query ? fg : dim,
+          shortened ? shortened : *map->query ? input : hint);
+
     symbol_button(cr, (cairo_rectangle_int_t) {
         left + 716,
         32,
@@ -2397,14 +2588,27 @@ draw_search(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
         68
     }, ICON_CLOSE, bg, fg);
 
+    unsigned result_fg = map->search_stale ? dim : fg;
+    unsigned completion_fg = map->search_stale ? dim : accent;
+
     if (map->mode == KEYBOARD) {
-        for (int i = 0; i < MIN(map->count, 3); i++) {
-            int x = left + i * 268;
-            rounded_rect(cr, x + 2, 115, 258, 64, 20, bg);
-            label(cr, x + 16, 154, 228, 21, i < map->suggestions ? accent : fg, map->places[i].name);
+        int completions = preview_completions(map);
+        for (int i = 0; i < preview_count(map); i++) {
+            cairo_rectangle_int_t rect = preview_rect(i);
+            rect.x += left;
+            rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 20, bg);
+            if (i < completions) {
+                label(cr, rect.x + 14, rect.y + 27, rect.width - 28, 20,
+                      completion_fg, map->completions[i].query);
+                label(cr, rect.x + 14, rect.y + 49, rect.width - 28, 16, dim, "Complete query");
+            } else {
+                const OrganicMapsPlace *place = &map->places[i - completions];
+                label(cr, rect.x + 14, rect.y + 27, rect.width - 28, 20, result_fg, place->name);
+                label(cr, rect.x + 14, rect.y + 49, rect.width - 28, 16, dim, place->address[0] ? place->address : place->category);
+            }
         }
 
-        if (!map->count) {
+        if (!preview_count(map)) {
             const char *line = map->choosing_start ? "From" : "Where to?";
             if (map->query[0])
                 line = map->searching || map->search_at ? "Searching..." :
@@ -2412,22 +2616,29 @@ draw_search(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
             center_text(cr, width / 2, 155, 22, dim, line);
         }
 
-        for (int i = 0; i < 40; i++) {
+        for (size_t i = 0; i < sizeof keys - 1; i++) {
+            cairo_rectangle_int_t rect = search_key(i);
             char key[] = { keys[i], 0 };
-            button(cr, left + (i % 10) * 80 + 4, 196 + i / 10 * 80, 72, key, bg, fg);
+            button(cr, left + rect.x, rect.y, rect.width, key, bg, fg);
         }
 
-        button(cr, left + 4, 520, SEARCH_SPACE_WIDTH, "Space", bg, fg);
+        button(cr, left + 4, SEARCH_FOOTER_Y, SEARCH_SPACE_WIDTH, "Space", bg, fg);
+        for (size_t i = 0; i < sizeof extra_keys - 1; i++) {
+            cairo_rectangle_int_t rect = extra_key(i);
+            char key[] = { extra_keys[i], 0 };
+            button(cr, left + rect.x, rect.y, rect.width, key, bg, fg);
+        }
+
         symbol_button(cr, (cairo_rectangle_int_t) {
             left + SEARCH_BACKSPACE_X,
-            520,
+            SEARCH_FOOTER_Y,
             104,
             68
         }, ICON_BACKSPACE, bg, fg);
 
         symbol_button(cr, (cairo_rectangle_int_t) {
             left + SEARCH_SUBMIT_X,
-            520,
+            SEARCH_FOOTER_Y,
             112,
             68
         }, ICON_SEARCH, accent, card);
@@ -2435,7 +2646,7 @@ draw_search(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
         return;
     }
 
-    if (!map->count) {
+    if (!map->count && !map->suggestions) {
         const char *line = map->searching ? "Searching..." : map->failed ?
                            "Search unavailable" : "No matching places";
         center_text(cr, width / 2, 260, 30, fg, line);
@@ -2447,12 +2658,62 @@ draw_search(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
         }
     }
 
-    for (int i = 0; i < map->count; i++) {
-        int y = 120 + i * 94;
-        const OrganicMapsPlace *place = &map->places[i];
-        rounded_rect(cr, left, y, 800, 86, 22, bg);
-        label(cr, left + 22, y + 35, 756, 25, fg, place->name);
-        label(cr, left + 22, y + 66, 756, 20, dim, place->address);
+    int rows = MIN(SEARCH_ROWS, map->count ? map->count - map->search_offset : map->suggestions);
+    for (int i = 0; i < rows; i++) {
+        cairo_rectangle_int_t rect = search_row(i);
+        rect.x += left;
+        rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 22, bg);
+
+        if (!map->count) {
+            label(cr, rect.x + 22, rect.y + 35, 756, 25, completion_fg, map->completions[i].query);
+            label(cr, rect.x + 22, rect.y + 66, 756, 20, dim, "Continue typing");
+            continue;
+        }
+
+        const OrganicMapsPlace *place = &map->places[map->search_offset + i];
+        int title_width = 756;
+        if (map->located) {
+            double distance = organicmaps_distance(map->fix.position.latitude, map->fix.position.longitude,
+                                                   place->position.latitude, place->position.longitude);
+            if (isfinite(distance)) {
+                char value[32], display[40];
+                navigation_distance(value, sizeof value, distance, map->prefs.units);
+                g_snprintf(display, sizeof display, "%s%s", map->stale ? "~" : "", value);
+                title_width -= 140;
+                center_text(cr, rect.x + rect.width - 79, rect.y + 28, 19, dim, display);
+            }
+        }
+
+        label(cr, rect.x + 22, rect.y + 35, title_width, 25, result_fg, place->name);
+
+        char detail[sizeof place->address + sizeof place->category + 4];
+        const char *category = strcmp(place->name, place->category) ? place->category : "";
+        g_snprintf(detail, sizeof detail, "%s%s%s", place->address,
+                   place->address[0] && *category ? " · " : "", category);
+        int detail_width = 756;
+        if (place->opening != OM_OPEN_UNKNOWN) {
+            center_text(cr, rect.x + rect.width - 79, rect.y + 62, 19, dim,
+                        place->opening == OM_OPEN ? "Open" : "Closed");
+            detail_width -= 140;
+        }
+
+        label(cr, rect.x + 22, rect.y + 66, detail_width, 20, dim, detail);
+    }
+
+    if (map->search_offset)
+        button(cr, left, SEARCH_FOOTER_Y, 160, "<", bg, map->search_stale ? dim : fg);
+    if (map->search_offset + SEARCH_ROWS < map->count)
+        button(cr, left + 640, SEARCH_FOOTER_Y, 160, ">", bg, map->search_stale ? dim : fg);
+
+    if (map->count || map->searching) {
+        char range[80];
+        if (map->search_stale || !map->count)
+            g_strlcpy(range, "Searching...", sizeof range);
+        else
+            g_snprintf(range, sizeof range, "%d - %d of %d%s%s", map->search_offset + 1,
+                       map->search_offset + rows, map->count, map->searching ? "+" : "",
+                       map->search_building_only ? " · Unit omitted" : "");
+        center_text(cr, width / 2, SEARCH_FOOTER_Y + 34, 21, dim, range);
     }
 }
 
