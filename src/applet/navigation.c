@@ -139,7 +139,7 @@ description(char *out, size_t size, const char *turn, unsigned exit)
         value = "Arrive at destination";
     } else if (strstr(turn, "RoundAbout")) {
         if (exit) {
-            g_snprintf(out, size, strstr(turn, "Leave") ? "Take exit %u" : "Roundabout · exit %u", exit);
+            g_snprintf(out, size, strstr(turn, "Leave") ? "Take exit %u" : "Roundabout - exit %u", exit);
             return;
         }
 
@@ -329,7 +329,7 @@ navigation_draw(cairo_t *cr, const Navigation *nav, OrganicMapsUnits units, int 
 
         const char *street = guide->next_street[0] ? guide->next_street : guide->street;
         int tx = NAV_BANNER_X + 88;
-        g_autofree char *detail = g_strdup_printf("%s%s%s", distance, street[0] ? " · " : "", street);
+        g_autofree char *detail = g_strdup_printf("%s%s%s", distance, street[0] ? " - " : "", street);
         cairo_save(cr);
         cairo_rectangle(cr, tx, NAV_BANNER_Y + 8, NAV_BANNER_WIDTH - 104, NAV_BANNER_HEIGHT - 16);
         cairo_clip(cr);
