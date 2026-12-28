@@ -56,7 +56,8 @@
 #define ROUTE_CHOICES 4
 #define ROUTE_MENU_HEADER 48
 #define ROUTE_MENU_ROW 72
-#define ROUTE_MENU_FOOTER 44
+#define ROUTE_MENU_DURATION (180 * G_TIME_SPAN_MILLISECOND)
+#define ROUTE_MENU_SLIDE 16
 #define ROUTE_MENU_PADDING 8
 #define ROUTE_MENU_REFRESH G_TIME_SPAN_SECOND
 
@@ -165,6 +166,8 @@ struct map {
     size_t route_count;
     gint64 routes_at;
     gboolean routes_open;
+    gint64 routes_animation_at;
+    double routes_progress;
     gboolean route_error;
     gboolean clock_12h;
     gboolean overview;
@@ -320,8 +323,6 @@ routes_rect(const Map *map, int width)
     cairo_rectangle_int_t rect = panel_layout(map, width).body;
     int height = ROUTE_MENU_HEADER + ROUTE_MENU_PADDING +
                  (int)map->route_count * ROUTE_MENU_ROW;
-    if (map->route_count < 2)
-        height += ROUTE_MENU_FOOTER;
 
     rect.y -= height + PANEL_GAP;
     rect.height = height;
@@ -457,6 +458,8 @@ clear_routes(Map *map)
     map->route_count = 0;
     map->variant = 0;
     map->routes_open = FALSE;
+    map->routes_animation_at = 0;
+    map->routes_progress = 0;
     map->route_error = FALSE;
     map->routes_at = 0;
 }
@@ -1465,6 +1468,9 @@ routes_tap(Map *map, int x, int y, int width)
         return FALSE;
 
     if (contains(routes_rect(map, width), x, y)) {
+        if (map->routes_progress < 1)
+            return TRUE;
+
         for (size_t i = 0; i < map->route_count; i++) {
             if (!contains(route_row(map, width, i), x, y))
                 continue;
@@ -1741,6 +1747,32 @@ overlay_kind(const Map *map)
 }
 
 static void
+routes_animation_update(Map *map, gint64 now, gboolean visible)
+{
+    double progress = map->routes_progress;
+
+    if (!visible || !routes_available(map) || overlay_kind(map)) {
+        map->routes_open = FALSE;
+        map->routes_progress = 0;
+        map->routes_animation_at = 0;
+    } else {
+        double target = map->routes_open ? 1 : 0;
+        if (progress != target) {
+            if (map->routes_animation_at) {
+                double step = (double)(now - map->routes_animation_at) / ROUTE_MENU_DURATION;
+                map->routes_progress = CLAMP(progress + (map->routes_open ? step : -step), 0, 1);
+            }
+            map->routes_animation_at = map->routes_progress == target ? 0 : now;
+        } else {
+            map->routes_animation_at = 0;
+        }
+    }
+
+    if (progress != map->routes_progress)
+        map->revision++;
+}
+
+static void
 overlay_update(Map *map, gint64 now, gboolean visible)
 {
     int kind = overlay_kind(map);
@@ -1873,7 +1905,8 @@ map_update(Map *map, const LocationInfo *info, gboolean visible, gboolean light,
         }
     }
 
-    overlay_update(map, g_get_monotonic_time(), visible);
+    routes_animation_update(map, now, visible);
+    overlay_update(map, now, visible);
 
     return map->revision;
 }
@@ -2368,12 +2401,9 @@ draw_panel(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
 }
 
 static void
-draw_routes(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
-            unsigned fg, unsigned dim, unsigned accent)
+draw_route_menu(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
+                unsigned fg, unsigned dim, unsigned accent)
 {
-    if (!map->routes_open || !routes_available(map))
-        return;
-
     cairo_rectangle_int_t rect = routes_rect(map, width);
     rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 27, card);
     label(cr, rect.x + 20, rect.y + 32, rect.width - 40, 23, fg,
@@ -2385,10 +2415,16 @@ draw_routes(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
         unsigned primary = route->active ? accent : fg;
         char title[32], time[32], distance[32], eta[64];
         g_snprintf(title, sizeof title, "Route %zu", route->index + 1);
-        route_duration(time, sizeof time, route->seconds);
-        navigation_distance(distance, sizeof distance, route->remaining_m, map->prefs.units);
-        g_autofree char *clock = route_arrival(map, route->seconds);
-        g_snprintf(eta, sizeof eta, "ETA %s", clock);
+        if (route->seconds >= 0 && route->remaining_m >= 0) {
+            route_duration(time, sizeof time, route->seconds);
+            navigation_distance(distance, sizeof distance, route->remaining_m, map->prefs.units);
+            g_autofree char *clock = route_arrival(map, route->seconds);
+            g_snprintf(eta, sizeof eta, "ETA %s", clock);
+        } else {
+            g_strlcpy(eta, "ETA on selection", sizeof eta);
+            g_strlcpy(time, "Recalculate", sizeof time);
+            distance[0] = 0;
+        }
 
         rounded_rect(cr, row.x, row.y, row.width, row.height, 18, bg);
         cairo_save(cr);
@@ -2409,11 +2445,31 @@ draw_routes(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
         center_text(cr, row.x + row.width * 0.75, row.y + 21, 24, primary, time);
         center_text(cr, row.x + row.width * 0.75, row.y + 48, 20, dim, distance);
     }
+}
 
-    if (map->route_count < 2) {
-        const char *message = map->mode == GUIDANCE ? "No other routes from here" : "No other routes available";
-        center_text(cr, rect.x + rect.width / 2.0, rect.y + rect.height - 26, 19, dim, message);
+static void
+draw_routes(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
+            unsigned fg, unsigned dim, unsigned accent)
+{
+    if (map->routes_progress <= 0 || !routes_available(map))
+        return;
+
+    if (map->routes_progress >= 1) {
+        draw_route_menu(cr, map, width, card, bg, fg, dim, accent);
+        return;
     }
+
+    double ease = 1 - pow(1 - map->routes_progress, 3);
+    cairo_rectangle_int_t rect = routes_rect(map, width);
+    cairo_save(cr);
+    cairo_rectangle(cr, rect.x, rect.y, rect.width, rect.height);
+    cairo_clip(cr);
+    cairo_push_group(cr);
+    cairo_translate(cr, 0, ROUTE_MENU_SLIDE * (1 - ease));
+    draw_route_menu(cr, map, width, card, bg, fg, dim, accent);
+    cairo_pop_group_to_source(cr);
+    cairo_paint_with_alpha(cr, ease);
+    cairo_restore(cr);
 }
 
 static void
