@@ -60,6 +60,10 @@
 #define ROUTE_MENU_SLIDE 16
 #define ROUTE_MENU_PADDING 8
 #define ROUTE_MENU_REFRESH G_TIME_SPAN_SECOND
+#define AVOID_MENU_HEADER 48
+#define AVOID_MENU_ROW 58
+#define AVOID_MENU_FOOTER 64
+#define AVOID_MENU_PADDING 8
 
 enum {
     HISTORY,
@@ -111,6 +115,7 @@ typedef struct {
     cairo_rectangle_int_t body;
     cairo_rectangle_int_t action;
     cairo_rectangle_int_t close;
+    cairo_rectangle_int_t avoidance;
 } PanelLayout;
 
 typedef struct {
@@ -161,6 +166,11 @@ struct map {
     char coverage_activity[24];
     Navigation nav;
     unsigned avoid;
+    unsigned avoid_draft;
+    gboolean avoid_open;
+    char avoid_error[96];
+    OrganicMapsCoordinate route_start;
+    gboolean resume_guidance;
     size_t variant;
     OrganicMapsAlternative routes[ROUTE_CHOICES];
     size_t route_count;
@@ -307,7 +317,58 @@ panel_layout(const Map *map, int width)
         PANEL_ACTION
     };
 
+    if (map->mode == PIN || map->mode == PREVIEW || map->mode == GUIDANCE) {
+        layout.avoidance = (cairo_rectangle_int_t) {
+            layout.action.x - PANEL_GAP - PANEL_ACTION,
+            button_y,
+            PANEL_ACTION,
+            PANEL_ACTION
+        };
+    }
+
     return layout;
+}
+
+static gboolean
+avoidance_available(const Map *map)
+{
+    return (map->mode == PIN || map->mode == PREVIEW || map->mode == GUIDANCE) &&
+           !map->nav.rebuilding;
+}
+
+static cairo_rectangle_int_t
+avoidance_rect(const Map *map, int width)
+{
+    cairo_rectangle_int_t rect = panel_layout(map, width).body;
+    int height = AVOID_MENU_HEADER + G_N_ELEMENTS(exclusions) * AVOID_MENU_ROW + AVOID_MENU_FOOTER;
+    rect.y -= height + PANEL_GAP;
+    rect.height = height;
+    return rect;
+}
+
+static cairo_rectangle_int_t
+avoidance_row(const Map *map, int width, size_t index)
+{
+    cairo_rectangle_int_t rect = avoidance_rect(map, width);
+    return (cairo_rectangle_int_t) {
+        rect.x + AVOID_MENU_PADDING,
+        rect.y + AVOID_MENU_HEADER + (int)index * AVOID_MENU_ROW,
+        rect.width - AVOID_MENU_PADDING * 2,
+        AVOID_MENU_ROW - 6
+    };
+}
+
+static cairo_rectangle_int_t
+avoidance_button(const Map *map, int width, gboolean apply)
+{
+    cairo_rectangle_int_t rect = avoidance_rect(map, width);
+    int w = (rect.width - AVOID_MENU_PADDING * 3) / 2;
+    return (cairo_rectangle_int_t) {
+        rect.x + AVOID_MENU_PADDING + (apply ? w + AVOID_MENU_PADDING : 0),
+        rect.y + rect.height - PANEL_ACTION - AVOID_MENU_PADDING,
+        w,
+        PANEL_ACTION
+    };
 }
 
 static gboolean
@@ -373,7 +434,7 @@ pin_button_rect(int index)
 static gboolean
 coverage_available(const Map *map)
 {
-    return !map->sheet && !map->nav.open && !map->routes_open &&
+    return !map->sheet && !map->nav.open && !map->routes_open && !map->avoid_open &&
            (map->mode == BROWSE || map->mode >= PIN);
 }
 
@@ -505,17 +566,20 @@ route_changed(Map *map, gboolean geometry)
 
     if (!route.ready || route.finished || route.rebuilding || route.building) {
         map->nav.open = FALSE;
+        map->avoid_open = FALSE;
         clear_routes(map);
     }
 
     if (route.finished) {
         organicmaps_stop(map->engine);
         map->mode = PIN;
+        map->resume_guidance = FALSE;
+        map->nav = (Navigation) { 0 };
         map->overview = FALSE;
         g_strlcpy(map->status, "You have arrived", sizeof map->status);
     } else if (route.rebuilding || route.building) {
-        map->nav.rebuilding = route.rebuilding;
-        g_strlcpy(map->status, route.rebuilding ? "Rerouting..." : "Finding route...", sizeof map->status);
+        map->nav.rebuilding = route.rebuilding || map->resume_guidance;
+        g_strlcpy(map->status, map->nav.rebuilding ? "Rerouting..." : "Finding route...", sizeof map->status);
     } else if (route.ready) {
         if (map->nav.rebuilding)
             map->overview = FALSE;
@@ -526,6 +590,18 @@ route_changed(Map *map, gboolean geometry)
         }
 
         map->status[0] = 0;
+        if (map->resume_guidance) {
+            /* resume following as soon as it is ready. */
+            map->resume_guidance = FALSE;
+            if (route.following || organicmaps_follow(map->engine)) {
+                map->centered = TRUE;
+                map->recenter_until = 0;
+            } else {
+                map->mode = PREVIEW;
+                g_strlcpy(map->status, "Could not resume guidance", sizeof map->status);
+            }
+            geometry = TRUE;
+        }
         navigation_update(&map->nav, map->engine, geometry || map->mode == PREVIEW);
         if (geometry || !map->route_count) {
             /* Do not change the row under a finger during a route rebuild. */
@@ -537,14 +613,18 @@ route_changed(Map *map, gboolean geometry)
         }
     } else if (route.result != OM_ROUTE_PENDING) {
         char id[256];
+        gboolean rerouting = map->resume_guidance;
         map->mode = PIN;
         map->overview = FALSE;
         map->manual = FALSE;
+        /* Keep the intention to resume so adjusting the exclusions can retry guidance. */
+        map->nav = (Navigation) { 0 };
 
         if (route.missing && organicmaps_missing(map->engine, 0, id, sizeof id))
             g_snprintf(map->status, sizeof map->status, "Missing map: %s", id);
         else
-            g_strlcpy(map->status, "No route found. Check regional maps.", sizeof map->status);
+            g_strlcpy(map->status, rerouting ? "No route found. Adjust avoidances." :
+                      "No route found. Check regional maps.", sizeof map->status);
     }
 
     map->revision++;
@@ -966,6 +1046,7 @@ pin(Map *map, const OrganicMapsPlace *place)
     map->manual = FALSE;
     map->choosing_start = FALSE;
     map->destination = *place;
+    map->resume_guidance = FALSE;
     map->recenter_until = 0;
     map->centered = FALSE;
     map->status[0] = 0;
@@ -1132,9 +1213,11 @@ sheet_tap(Map *map, int x, int y)
 }
 
 static void
-plan(Map *map, OrganicMapsCoordinate start, gboolean manual)
+plan(Map *map, OrganicMapsCoordinate start, gboolean manual, gboolean resume)
 {
+    map->route_start = start;
     map->manual = manual;
+    map->resume_guidance = resume;
     map->choosing_start = FALSE;
     map->mode = PIN;
     OrganicMapsCoordinate points[] = {
@@ -1143,12 +1226,16 @@ plan(Map *map, OrganicMapsCoordinate start, gboolean manual)
     };
 
     map->overview = FALSE;
+    map->recenter_until = 0;
+    map->avoid_open = FALSE;
     map->nav = (Navigation) { 0 };
+    map->camera = (OrganicMapsSpeedCamera) { 0 };
     clear_routes(map);
 
     if (organicmaps_route(map->engine, points, G_N_ELEMENTS(points), OM_CAR, map->avoid)) {
-        map->mode = BUILDING;
-        g_strlcpy(map->status, "Finding route...", sizeof map->status);
+        map->mode = resume ? GUIDANCE : BUILDING;
+        map->nav.rebuilding = resume;
+        g_strlcpy(map->status, resume ? "Rerouting..." : "Finding route...", sizeof map->status);
     } else {
         g_strlcpy(map->status, "Could not plan route", sizeof map->status);
     }
@@ -1158,7 +1245,7 @@ static void
 choose(Map *map, const OrganicMapsPlace *place)
 {
     if (map->choosing_start)
-        plan(map, place->position, TRUE);
+        plan(map, place->position, TRUE, FALSE);
     else
         pin(map, place);
 }
@@ -1407,6 +1494,16 @@ panel(Map *map, int x, int y, int width)
     if (!contains(layout.body, x, y))
         return FALSE;
 
+    if (contains(layout.avoidance, x, y)) {
+        if (avoidance_available(map)) {
+            map->avoid_open = TRUE;
+            map->avoid_draft = map->avoid;
+            map->avoid_error[0] = 0;
+            map->routes_open = FALSE;
+        }
+        return TRUE;
+    }
+
     gboolean action = contains(layout.action, x, y);
     if (contains(layout.close, x, y) || (map->mode == GUIDANCE && action)) {
         organicmaps_stop(map->engine);
@@ -1415,6 +1512,9 @@ panel(Map *map, int x, int y, int width)
         map->recenter_until = 0;
         map->status[0] = 0;
         map->manual = FALSE;
+        map->resume_guidance = FALSE;
+        map->avoid_open = FALSE;
+        map->nav = (Navigation) { 0 };
         clear_routes(map);
         map->destination = (OrganicMapsPlace) { 0 };
         map->overview = FALSE;
@@ -1434,8 +1534,10 @@ panel(Map *map, int x, int y, int width)
     map->routes_open = FALSE;
 
     if (map->mode == PIN) {
-        if (map->located)
-            plan(map, map->fix.position, FALSE);
+        if (map->resume_guidance && !map->located)
+            g_strlcpy(map->status, "Waiting for GPS position", sizeof map->status);
+        else if (map->located)
+            plan(map, map->fix.position, FALSE, map->resume_guidance);
         else
             begin_query(map, TRUE);
     } else if (map->mode == PREVIEW && (map->manual || !map->located)) {
@@ -1494,15 +1596,71 @@ routes_tap(Map *map, int x, int y, int width)
 
     map->routes_open = FALSE;
     PanelLayout layout = panel_layout(map, width);
-    if (contains(layout.action, x, y) || contains(layout.close, x, y))
+    if (contains(layout.action, x, y) || contains(layout.close, x, y) ||
+        contains(layout.avoidance, x, y))
         return FALSE;
 
     return TRUE;
 }
 
 static void
+avoidance_tap(Map *map, int x, int y, int width)
+{
+    if (!contains(avoidance_rect(map, width), x, y) ||
+        contains(avoidance_button(map, width, FALSE), x, y)) {
+        map->avoid_open = FALSE;
+        return;
+    }
+
+    for (size_t i = 0; i < G_N_ELEMENTS(exclusions); i++) {
+        if (contains(avoidance_row(map, width, i), x, y)) {
+            map->avoid_draft ^= exclusions[i];
+            map->avoid_error[0] = 0;
+            return;
+        }
+    }
+
+    if (!contains(avoidance_button(map, width, TRUE), x, y))
+        return;
+
+    if (map->avoid_draft == map->avoid) {
+        map->avoid_open = FALSE;
+        return;
+    }
+
+    if (!avoidance_available(map)) {
+        map->avoid_open = FALSE;
+        return;
+    }
+
+    gboolean guiding = map->mode == GUIDANCE || map->resume_guidance;
+    if (guiding && !map->located) {
+        g_strlcpy(map->avoid_error, "Waiting for GPS position", sizeof map->avoid_error);
+        return;
+    }
+
+    if (!organicmaps_set_car_avoidances(map->engine, map->avoid_draft)) {
+        g_strlcpy(map->avoid_error, "Could not save avoidances", sizeof map->avoid_error);
+        return;
+    }
+
+    map->avoid = map->avoid_draft;
+    map->avoid_open = FALSE;
+    if (guiding || map->mode == PREVIEW) {
+        OrganicMapsCoordinate start = !map->manual && map->located ?
+                                      map->fix.position : map->route_start;
+        plan(map, start, map->manual, guiding);
+    }
+}
+
+static void
 tap(Map *map, int x, int y, int width)
 {
+    if (map->avoid_open) {
+        avoidance_tap(map, x, y, width);
+        return;
+    }
+
     if (map->nav.open) {
         navigation_tap(&map->nav, map->engine, x - (width - 800) / 2, y);
         return;
@@ -1612,7 +1770,7 @@ tap(Map *map, int x, int y, int width)
 
     if (organicmaps_coordinate(map->engine, pixel, &place.position)) {
         if (picking) {
-            plan(map, place.position, TRUE);
+            plan(map, place.position, TRUE, FALSE);
         } else {
             organicmaps_address(map->engine, place.position, place.address, sizeof place.address);
             g_snprintf(place.name, sizeof place.name, "%.5f, %.5f",
@@ -1625,7 +1783,7 @@ tap(Map *map, int x, int y, int width)
 static gboolean
 can_move(const Map *map)
 {
-    return !map->sheet && !map->nav.open && !map->routes_open &&
+    return !map->sheet && !map->nav.open && !map->routes_open && !map->avoid_open &&
            (map->mode == BROWSE || map->mode >= PIN);
 }
 
@@ -1742,6 +1900,8 @@ overlay_kind(const Map *map)
         return 6;
     if (map->mode == PLACES)
         return 7;
+    if (map->avoid_open)
+        return 8;
 
     return 0;
 }
@@ -1880,6 +2040,10 @@ map_update(Map *map, const LocationInfo *info, gboolean visible, gboolean light,
 
     if (!visible) {
         map->pressed = FALSE;
+        if (map->avoid_open) {
+            map->avoid_open = FALSE;
+            map->revision++;
+        }
         if (map->routes_open) {
             map->routes_open = FALSE;
             map->revision++;
@@ -2376,11 +2540,12 @@ draw_panel(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
     cairo_rectangle_int_t rect = layout.body;
     rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 27, card);
     int tx = rect.x + 18;
-    int text_width = layout.action.x - PANEL_INSET - tx;
+    int text_right = layout.avoidance.width ? layout.avoidance.x : layout.action.x;
+    int text_width = text_right - PANEL_INSET - tx;
 
     if (selectable) {
         text_width -= 36;
-        route_chevron(cr, layout.action.x - 26, rect.y + rect.height / 2.0,
+        route_chevron(cr, text_right - 26, rect.y + rect.height / 2.0,
                       map->routes_open, accent);
     }
 
@@ -2391,6 +2556,11 @@ draw_panel(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
         label(cr, tx, rect.y + 53, text_width, 19, dim, subtitle);
     }
 
+    if (layout.avoidance.width) {
+        unsigned color = !avoidance_available(map) ? dim : (map->avoid || map->avoid_open) ? accent : fg;
+        symbol_button(cr, layout.avoidance, ICON_SETTINGS, bg, color);
+    }
+
     if (map->mode == GUIDANCE) {
         symbol_button(cr, layout.action, icon, 0xba3546, 0xffffff);
     } else {
@@ -2398,6 +2568,49 @@ draw_panel(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
         symbol_button(cr, layout.action, icon, enabled ? accent : bg, enabled ? card : dim);
         symbol_button(cr, layout.close, ICON_CLOSE, bg, fg);
     }
+}
+
+static void
+draw_avoidance_menu(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
+                    unsigned fg, unsigned dim, unsigned accent)
+{
+    cairo_rectangle_int_t rect = avoidance_rect(map, width);
+    rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 27, card);
+    label(cr, rect.x + 20, rect.y + 32, rect.width - 40, 23, fg,
+          map->avoid_error[0] ? map->avoid_error : "Avoid on route");
+
+    for (size_t i = 0; i < G_N_ELEMENTS(exclusions); i++) {
+        cairo_rectangle_int_t row = avoidance_row(map, width, i);
+        gboolean selected = map->avoid_draft & exclusions[i];
+        int cx = row.x + row.width - 29;
+        int cy = row.y + row.height / 2;
+
+        rounded_rect(cr, row.x, row.y, row.width, row.height, 18, bg);
+        label(cr, row.x + 18, row.y + row.height / 2 + 8, row.width - 70, 24, fg, roads[i]);
+        cairo_save(cr);
+        cairo_set_line_width(cr, 3);
+        set_color(cr, selected ? accent : dim);
+        cairo_new_path(cr);
+        cairo_arc(cr, cx, cy, 12, 0, 2 * G_PI);
+        if (selected) {
+            cairo_fill(cr);
+            set_color(cr, card);
+            cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+            cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+            cairo_move_to(cr, cx - 5, cy);
+            cairo_line_to(cr, cx - 1, cy + 4);
+            cairo_line_to(cr, cx + 6, cy - 4);
+        }
+        cairo_stroke(cr);
+        cairo_restore(cr);
+    }
+
+    cairo_rectangle_int_t cancel = avoidance_button(map, width, FALSE);
+    cairo_rectangle_int_t apply = avoidance_button(map, width, TRUE);
+    rounded_rect(cr, cancel.x, cancel.y, cancel.width, cancel.height, 20, bg);
+    center_text(cr, cancel.x + cancel.width / 2.0, cancel.y + cancel.height / 2.0, 22, fg, "Cancel");
+    rounded_rect(cr, apply.x, apply.y, apply.width, apply.height, 20, accent);
+    center_text(cr, apply.x + apply.width / 2.0, apply.y + apply.height / 2.0, 22, card, "Apply");
 }
 
 static void
@@ -2584,7 +2797,9 @@ static void
 draw_overlay(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
              unsigned fg, unsigned dim, unsigned accent)
 {
-    if (map->nav.open) {
+    if (map->avoid_open) {
+        draw_avoidance_menu(cr, map, width, card, bg, fg, dim, accent);
+    } else if (map->nav.open) {
         navigation_draw(cr, &map->nav, map->prefs.units, width, card, bg, fg, accent);
         if (map->manual) {
             g_autoptr(GDateTime) arrival = g_date_time_new_from_unix_local(map->arrival_minute * 60);
