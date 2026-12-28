@@ -32,6 +32,12 @@
 #define OVERLAY_DURATION (180 * G_TIME_SPAN_MILLISECOND)
 #define COVERAGE_HEIGHT 60
 #define COVERAGE_WIDTH 540
+#define COVERAGE_BADGE_WIDTH 136
+#define COVERAGE_ZOOM 9
+#define COVERAGE_SETTLE (500 * G_TIME_SPAN_MILLISECOND)
+#define COVERAGE_REFRESH (500 * G_TIME_SPAN_MILLISECOND)
+#define REGION_RETRY (5 * G_TIME_SPAN_MINUTE)
+#define REGION_PENDING (2 * G_TIME_SPAN_SECOND)
 #define OPTION_ZOOM_Y 108
 #define OPTION_CAMERA_Y 188
 #define OPTION_UNITS_Y 268
@@ -105,6 +111,11 @@ typedef struct {
     cairo_rectangle_int_t close;
 } PanelLayout;
 
+typedef struct {
+    gint64 at;
+    gboolean accepted;
+} RegionAttempt;
+
 struct map {
     GAsyncQueue *input;
     OrganicMapsEngine *engine;
@@ -139,11 +150,13 @@ struct map {
     gboolean no_regions;
     gint64 search_at;
     gint64 coverage_at;
+    gint64 coverage_idle_at;
     gint64 region_checked;
     OrganicMapsCoordinate region_position;
     GHashTable *region_attempts;
     int suggestions;
     char coverage[160];
+    char coverage_activity[24];
     Navigation nav;
     unsigned avoid;
     size_t variant;
@@ -349,13 +362,27 @@ pin_button_rect(int index)
     };
 }
 
-static cairo_rectangle_int_t
-coverage_rect(void)
+static gboolean
+coverage_available(const Map *map)
 {
+    return !map->sheet && !map->nav.open && !map->routes_open &&
+           (map->mode == BROWSE || map->mode >= PIN);
+}
+
+static cairo_rectangle_int_t
+coverage_rect(const Map *map, int width)
+{
+    int y = MAP_MARGIN + CONTROL_HEIGHT + ROW_GAP;
+    if (map->mode == GUIDANCE) {
+        y = navigation_warning_y(&map->nav);
+        if (map->camera.visible && map->located && !map->stale)
+            y += 68 + 6;
+    }
+
     return (cairo_rectangle_int_t) {
         CONTROL_X,
-        MAP_MARGIN + CONTROL_HEIGHT + ROW_GAP,
-        COVERAGE_WIDTH,
+        y,
+        MIN(COVERAGE_WIDTH, width - 2 * MAP_MARGIN),
         COVERAGE_HEIGHT
     };
 }
@@ -585,6 +612,45 @@ check_local_maps(Map *map)
     }
 }
 
+static gboolean
+region_missing(const OrganicMapsRegion *region)
+{
+    return region->leaf && (region->status == OM_ABSENT || region->status == OM_FAILED);
+}
+
+static RegionAttempt *
+region_attempt(const Map *map, const char *id)
+{
+    return map->region_attempts ? g_hash_table_lookup(map->region_attempts, id) : NULL;
+}
+
+static gboolean
+request_region(Map *map, const OrganicMapsRegion *region, gint64 now)
+{
+    if (!region_missing(region))
+        return FALSE;
+
+    if (!map->region_attempts)
+        map->region_attempts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+
+    RegionAttempt *attempt = region_attempt(map, region->id);
+    if (attempt && now - attempt->at < REGION_RETRY)
+        return FALSE;
+
+    if (!attempt) {
+        attempt = g_new0(RegionAttempt, 1);
+        g_hash_table_insert(map->region_attempts, g_strdup(region->id), attempt);
+    }
+
+    attempt->at = now;
+    OrganicMapsMapAction action = region->status == OM_FAILED ? OM_RETRY : OM_DOWNLOAD;
+    attempt->accepted = organicmaps_manage(map->engine, region->id, action);
+    if (!attempt->accepted)
+        g_warning("Could not download %s: %s", region->id, organicmaps_error());
+
+    return attempt->accepted;
+}
+
 static void
 check_region(Map *map, gint64 now)
 {
@@ -601,27 +667,100 @@ check_region(Map *map, gint64 now)
     map->region_position = position;
 
     OrganicMapsRegion region;
-    if (!organicmaps_region_at(map->engine, position, &region) || !region.leaf ||
-        (region.status != OM_ABSENT && region.status != OM_FAILED))
-        return;
+    if (organicmaps_region_at(map->engine, position, &region))
+        request_region(map, &region, now);
+}
 
-    if (!map->region_attempts)
-        map->region_attempts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+static void
+schedule_coverage(Map *map, gint64 at)
+{
+    if (!map->coverage_at || map->coverage_at > at)
+        map->coverage_at = at;
+}
 
-    /* Back off per region so failed downloads are not retried at every location fix. */
-    gint64 *attempt = g_hash_table_lookup(map->region_attempts, region.id);
-    if (attempt && now - *attempt < 5 * 60 * G_USEC_PER_SEC)
-        return;
+static void
+check_coverage(Map *map, gint64 now)
+{
+    char message[sizeof map->coverage] = { 0 };
+    char activity[sizeof map->coverage_activity] = { 0 };
+    OrganicMapsCamera camera;
+    OrganicMapsRegion area;
 
-    if (!attempt) {
-        attempt = g_new(gint64, 1);
-        g_hash_table_insert(map->region_attempts, g_strdup(region.id), attempt);
+    map->coverage_at = 0;
+    if (organicmaps_camera(map->engine, &camera) && camera.zoom > COVERAGE_ZOOM &&
+        organicmaps_region_at(map->engine, camera.center, &area)) {
+        if (region_missing(&area)) {
+            if (coverage_available(map) && !map->pressed && !map->recenter_until &&
+                now >= map->coverage_idle_at) {
+                if (request_region(map, &area, now)) {
+                    OrganicMapsRegion refreshed;
+                    if (organicmaps_region(map->engine, area.id, &refreshed))
+                        area = refreshed;
+                }
+            } else {
+                schedule_coverage(map, MAX(now + COVERAGE_REFRESH, map->coverage_idle_at));
+            }
+        }
+
+        OrganicMapsMapStatus status = area.status;
+        RegionAttempt *attempt = region_attempt(map, area.id);
+        if (region_missing(&area) && attempt) {
+            /* The storage status may lag just after accepting a request. */
+            if (status == OM_ABSENT && attempt->accepted && now - attempt->at < REGION_PENDING)
+                status = OM_QUEUED;
+            else if (!attempt->accepted)
+                status = OM_FAILED;
+
+            schedule_coverage(map, MAX(now + COVERAGE_REFRESH, attempt->at + REGION_RETRY));
+        }
+
+        const char *name = area.name[0] ? area.name : area.id;
+        const char *prefix = NULL;
+
+        switch (status) {
+        case OM_ABSENT:
+            prefix = "Missing map";
+            break;
+        case OM_FAILED:
+            prefix = "Download failed";
+            break;
+        case OM_QUEUED:
+            prefix = "Missing map";
+            g_strlcpy(activity, "Queued", sizeof activity);
+            break;
+        case OM_DOWNLOADING:
+            prefix = area.total ? "Downloading" : "Missing map";
+            if (area.total) {
+                int percent = (int)(100.0 * MIN(1.0, (double)area.received / area.total));
+                g_snprintf(activity, sizeof activity, "%d%%", percent);
+            } else {
+                g_strlcpy(activity, "Downloading", sizeof activity);
+            }
+            break;
+        case OM_APPLYING:
+            prefix = "Missing map";
+            g_strlcpy(activity, "Installing", sizeof activity);
+            break;
+        default:
+            break;
+        }
+
+        if (prefix) {
+            const char *end;
+            g_snprintf(message, sizeof message, "%s: %s", prefix, name);
+            if (!g_utf8_validate(message, -1, &end))
+                message[end - message] = 0;
+        }
+
+        if (activity[0])
+            schedule_coverage(map, now + COVERAGE_REFRESH);
     }
 
-    *attempt = now;
-    OrganicMapsMapAction action = region.status == OM_FAILED ? OM_RETRY : OM_DOWNLOAD;
-    if (!organicmaps_manage(map->engine, region.id, action))
-        g_warning("Could not download %s: %s", region.id, organicmaps_error());
+    if (strcmp(map->coverage, message) || strcmp(map->coverage_activity, activity)) {
+        g_strlcpy(map->coverage, message, sizeof map->coverage);
+        g_strlcpy(map->coverage_activity, activity, sizeof map->coverage_activity);
+        map->revision++;
+    }
 }
 
 static void
@@ -708,11 +847,13 @@ changed(OrganicMapsEngine *engine, unsigned events, void *data)
     if ((events & OM_EVENT_STORAGE) && map->no_regions)
         check_local_maps(map);
 
-    /* Storage changes need an immediate coverage check */
+    gint64 now = g_get_monotonic_time();
+    if (events & OM_EVENT_VIEWPORT) {
+        map->coverage_idle_at = now + COVERAGE_SETTLE;
+        schedule_coverage(map, now + 200 * G_TIME_SPAN_MILLISECOND);
+    }
     if (events & OM_EVENT_STORAGE)
-        map->coverage_at = g_get_monotonic_time();
-    else if ((events & OM_EVENT_VIEWPORT) && !map->coverage_at)
-        map->coverage_at = g_get_monotonic_time() + 200000;
+        schedule_coverage(map, now);
 }
 
 static void
@@ -1373,6 +1514,19 @@ tap(Map *map, int x, int y, int width)
         return;
     }
 
+    if (map->coverage[0] && coverage_available(map) &&
+        contains(coverage_rect(map, width), x, y)) {
+        OrganicMapsCamera camera;
+        if (organicmaps_camera(map->engine, &camera) &&
+            organicmaps_center(map->engine, camera.center, COVERAGE_ZOOM, TRUE)) {
+            map->recenter_until = 0;
+            map->centered = FALSE;
+            map->overview = FALSE;
+        }
+
+        return;
+    }
+
     if ((map->mode == PREVIEW && y >= 20 && y < 88 && x >= 20 && x < 250) ||
         (map->mode == GUIDANCE && !map->nav.rebuilding && navigation_banner_hit(x, y))) {
         map->nav.open = TRUE;
@@ -1416,17 +1570,6 @@ tap(Map *map, int x, int y, int width)
     gboolean picking = map->mode == PIN && !map->located;
     if (map->mode != BROWSE && !picking)
         return;
-
-    if (!picking && map->coverage[0] && contains(coverage_rect(), x, y)) {
-        OrganicMapsCamera camera;
-        if (organicmaps_camera(map->engine, &camera)) {
-            map->recenter_until = 0;
-            map->centered = FALSE;
-            organicmaps_center(map->engine, camera.center, 9, TRUE);
-        }
-
-        return;
-    }
 
     if (!picking && y >= 20 && y < 20 + CONTROL_HEIGHT && x >= 20 && x < 20 + 2 * 88 + CONTROL_WIDTH) {
         int icon = (x - 20) / 88;
@@ -1487,11 +1630,12 @@ pan_start(const Map *map, int x, int y, int width)
         (speed_visible(map) && contains(speed_rect(width), x, y)))
         return FALSE;
 
+    if (map->coverage[0] && coverage_available(map) &&
+        contains(coverage_rect(map, width), x, y))
+        return FALSE;
+
     if (map->mode == BROWSE) {
         if (y >= 12 && y < 100 && x >= 12 && x < 276)
-            return FALSE;
-        if (map->coverage[0] &&
-            contains(coverage_rect(), x, y))
             return FALSE;
     } else if (map->mode == PIN &&
                (contains(pin_button_rect(0), x, y) || contains(pin_button_rect(1), x, y))) {
@@ -1686,25 +1830,6 @@ map_update(Map *map, const LocationInfo *info, gboolean visible, gboolean light,
         gint64 now = g_get_monotonic_time();
         if (map->mode == KEYBOARD && map->search_at && now >= map->search_at)
             search(map, FALSE);
-
-        if (visible && map->coverage_at && now >= map->coverage_at) {
-            map->coverage_at = 0;
-            map->coverage[0] = 0;
-            OrganicMapsCamera camera;
-            OrganicMapsRegion area;
-            if (organicmaps_camera(map->engine, &camera) && camera.zoom > 9 &&
-                organicmaps_region_at(map->engine, camera.center, &area)) {
-                const char *name = area.name[0] ? area.name : area.id;
-                if (area.status == OM_ABSENT)
-                    g_snprintf(map->coverage, sizeof map->coverage, "Missing map: %s", name);
-                else if (area.status == OM_FAILED)
-                    g_snprintf(map->coverage, sizeof map->coverage, "Download failed: %s", name);
-                else if (area.status == OM_DOWNLOADING || area.status == OM_QUEUED || area.status == OM_APPLYING)
-                    g_snprintf(map->coverage, sizeof map->coverage, "Downloading: %s", name);
-            }
-
-            map->revision++;
-        }
     }
 
     MapTouch *event;
@@ -1723,6 +1848,10 @@ map_update(Map *map, const LocationInfo *info, gboolean visible, gboolean light,
     }
 
     finish_recenter(map, g_get_monotonic_time());
+
+    gint64 now = g_get_monotonic_time();
+    if (visible && map->engine && map->coverage_at && now >= map->coverage_at)
+        check_coverage(map, now);
 
     if (map->routes_open && !map->pressed && g_get_monotonic_time() >= map->routes_at)
         refresh_routes(map);
@@ -2288,6 +2417,30 @@ draw_credit(cairo_t *cr, const Map *map, int width, unsigned card, unsigned dim)
 }
 
 static void
+draw_coverage(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
+              unsigned dim, unsigned accent)
+{
+    if (!map->coverage[0] || !coverage_available(map))
+        return;
+
+    cairo_rectangle_int_t rect = coverage_rect(map, width);
+    rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 24, card);
+
+    int text_width = rect.width - 84;
+    if (map->coverage_activity[0]) {
+        int badge = rect.x + rect.width - 68 - COVERAGE_BADGE_WIDTH;
+        rounded_rect(cr, badge, rect.y + 12, COVERAGE_BADGE_WIDTH, 36, 18, bg);
+        center_text(cr, badge + COVERAGE_BADGE_WIDTH / 2.0, rect.y + rect.height / 2.0,
+                    17, accent, map->coverage_activity);
+        text_width -= COVERAGE_BADGE_WIDTH + 12;
+    }
+
+    label(cr, rect.x + 20, rect.y + 39, text_width, 21, dim, map->coverage);
+    map_symbol(cr, rect.x + rect.width - 34, rect.y + rect.height / 2,
+               ICON_ZOOM_OUT, card, accent);
+}
+
+static void
 draw_controls(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
               unsigned fg, unsigned dim, unsigned accent)
 {
@@ -2301,14 +2454,6 @@ draw_controls(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg
                 CONTROL_WIDTH,
                 CONTROL_HEIGHT
             }, i, card, fg);
-
-        if (map->coverage[0]) {
-            cairo_rectangle_int_t rect = coverage_rect();
-            rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 24, card);
-            label(cr, rect.x + 20, rect.y + 39, rect.width - 84, 21, dim, map->coverage);
-            map_symbol(cr, rect.x + rect.width - 34, rect.y + rect.height / 2,
-                       ICON_ZOOM_OUT, card, accent);
-        }
     } else {
         if (map->mode == PIN) {
             symbol_button(cr, pin_button_rect(0), ICON_BOOKMARK, card, fg);
@@ -2363,6 +2508,7 @@ draw_controls(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg
         symbol_button(cr, control_rect(i), icon, card, color);
     }
 
+    draw_coverage(cr, map, width, card, bg, dim, accent);
     draw_credit(cr, map, width, card, dim);
     draw_routes(cr, map, width, card, bg, fg, dim, accent);
 }
