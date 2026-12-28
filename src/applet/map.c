@@ -43,6 +43,11 @@
 #define SEARCH_SUBMIT_X 684
 #define PIN_BUTTON_WIDTH 196
 #define OVERVIEW_SAMPLES 2048
+#define RECENTER_ZOOM 16
+#define RECENTER_TIMEOUT (3 * G_TIME_SPAN_SECOND)
+#define RECENTER_SETTLE (150 * G_TIME_SPAN_MILLISECOND)
+#define RECENTER_FINAL_TIMEOUT G_TIME_SPAN_SECOND
+#define RECENTER_TOLERANCE_M 10.0
 #define ROUTE_CHOICES 4
 #define ROUTE_MENU_HEADER 48
 #define ROUTE_MENU_ROW 72
@@ -115,7 +120,11 @@ struct map {
     gboolean centered;
     gboolean located;
     gboolean stale;
-    gboolean positioned;
+    gint64 recenter_until;
+    gint64 recenter_changed_at;
+    OrganicMapsCoordinate recenter_target;
+    MapMode recenter_mode;
+    gboolean recenter_finishing;
     int start_x;
     int start_y;
     int last_x;
@@ -607,6 +616,9 @@ changed(OrganicMapsEngine *engine, unsigned events, void *data)
 {
     Map *map = data;
 
+    if ((events & OM_EVENT_VIEWPORT) && map->recenter_until)
+        map->recenter_changed_at = g_get_monotonic_time();
+
     if (events & OM_EVENT_SPEED_CAMERA) {
         organicmaps_speed_camera(engine, &map->camera);
         map->revision++;
@@ -777,16 +789,9 @@ location(Map *map, const LocationInfo *info)
     if (info->bearing >= 0)
         organicmaps_compass(map->engine, info->bearing);
 
-    /* Keep the position centered and preserve zoom while browsing */
-    if (map->centered && map->mode == BROWSE) {
-        OrganicMapsCamera camera;
-        int zoom = 15;
-        if (map->positioned && organicmaps_camera(map->engine, &camera))
-            zoom = CLAMP(camera.zoom, 1, 20);
-
-        organicmaps_center(map->engine, map->fix.position, zoom, FALSE);
-        map->positioned = TRUE;
-    }
+    /* don't interrupt a recenter with a new camera command. */
+    if (map->centered && map->mode == BROWSE && !map->recenter_until)
+        organicmaps_center(map->engine, map->fix.position, RECENTER_ZOOM, FALSE);
 
     map->revision++;
 }
@@ -797,6 +802,7 @@ pin(Map *map, const OrganicMapsPlace *place)
     map->manual = FALSE;
     map->choosing_start = FALSE;
     map->destination = *place;
+    map->recenter_until = 0;
     map->centered = FALSE;
     map->status[0] = 0;
     map->mode = PIN;
@@ -1060,18 +1066,66 @@ keyboard(Map *map, int x, int y, int width)
 static void
 recenter(Map *map)
 {
-    if (!map->located)
+    if (!map->located ||
+        !organicmaps_center(map->engine, map->fix.position, RECENTER_ZOOM, TRUE))
         return;
 
-    if (map->mode == GUIDANCE) {
-        if (!map->centered && organicmaps_center(map->engine, map->fix.position, 16, TRUE)) {
-            map->overview = FALSE;
-            map->centered = organicmaps_tracking(map->engine, TRUE);
-        }
-    } else if (organicmaps_center(map->engine, map->fix.position, 16, TRUE)) {
-        map->centered = TRUE;
+    gint64 now = g_get_monotonic_time();
+    map->overview = FALSE;
+    map->centered = map->mode != GUIDANCE;
+    map->recenter_target = map->fix.position;
+    map->recenter_mode = map->mode;
+    map->recenter_changed_at = now;
+    map->recenter_until = now + RECENTER_TIMEOUT;
+    map->recenter_finishing = FALSE;
+    map->revision++;
+}
+
+static gboolean
+recenter_settled(const Map *map, gint64 now)
+{
+    if (now - map->recenter_changed_at < RECENTER_SETTLE)
+        return FALSE;
+
+    OrganicMapsCamera camera;
+    if (!organicmaps_camera(map->engine, &camera) || camera.zoom != RECENTER_ZOOM)
+        return FALSE;
+
+    return organicmaps_distance(camera.center.latitude, camera.center.longitude,
+                                map->recenter_target.latitude, map->recenter_target.longitude) <= RECENTER_TOLERANCE_M;
+}
+
+static void
+finish_recenter(Map *map, gint64 now)
+{
+    if (!map->recenter_until)
+        return;
+
+    if (map->mode != map->recenter_mode) {
+        map->recenter_until = 0;
+        return;
     }
 
+    if (now < map->recenter_until && !recenter_settled(map, now))
+        return;
+
+    if (!map->recenter_finishing) {
+        /*
+         * The animation either settled or timed out. Commit the newest GPS
+         * position before resuming normal following.
+         */
+        if (organicmaps_center(map->engine, map->fix.position, RECENTER_ZOOM, FALSE) && map->mode == GUIDANCE) {
+            map->recenter_target = map->fix.position;
+            map->recenter_changed_at = now;
+            map->recenter_until = now + RECENTER_FINAL_TIMEOUT;
+            map->recenter_finishing = TRUE;
+            return;
+        }
+    }
+
+    map->recenter_until = 0;
+    if (map->mode == GUIDANCE)
+        map->centered = organicmaps_tracking(map->engine, TRUE);
     map->revision++;
 }
 
@@ -1154,6 +1208,7 @@ route_overview(Map *map, int width)
 
     int zoom_level = (int)CLAMP(floor(scale), 1, 20);
     if (organicmaps_center(map->engine, center, zoom_level, TRUE)) {
+        map->recenter_until = 0;
         map->centered = FALSE;
         map->overview = TRUE;
         map->revision++;
@@ -1163,15 +1218,21 @@ route_overview(Map *map, int width)
 static void
 zoom(Map *map, double factor, gboolean animate)
 {
-    if (map->mode == GUIDANCE && map->centered &&
-        organicmaps_tracking(map->engine, FALSE)) {
+    if (map->mode == GUIDANCE && map->centered) {
+        if (!organicmaps_tracking(map->engine, FALSE))
+            return;
+
         map->centered = FALSE;
         map->revision++;
     }
 
-    if (organicmaps_zoom(map->engine, factor, animate) && map->overview) {
-        map->overview = FALSE;
-        map->revision++;
+    if (organicmaps_zoom(map->engine, factor, animate)) {
+        map->recenter_until = 0;
+        if (map->centered || map->overview) {
+            map->centered = FALSE;
+            map->overview = FALSE;
+            map->revision++;
+        }
     }
 }
 
@@ -1187,6 +1248,7 @@ panel(Map *map, int x, int y, int width)
         organicmaps_stop(map->engine);
         organicmaps_marker(map->engine, NULL);
         map->mode = BROWSE;
+        map->recenter_until = 0;
         map->status[0] = 0;
         map->manual = FALSE;
         clear_routes(map);
@@ -1222,6 +1284,7 @@ panel(Map *map, int x, int y, int width)
         if (organicmaps_follow(map->engine)) {
             map->overview = FALSE;
             map->mode = GUIDANCE;
+            map->recenter_until = 0;
             map->centered = TRUE;
             navigation_update(&map->nav, map->engine, FALSE);
             refresh_routes(map);
@@ -1344,6 +1407,7 @@ tap(Map *map, int x, int y, int width)
     if (!picking && map->coverage[0] && contains(coverage_rect(), x, y)) {
         OrganicMapsCamera camera;
         if (organicmaps_camera(map->engine, &camera)) {
+            map->recenter_until = 0;
             map->centered = FALSE;
             organicmaps_center(map->engine, camera.center, 9, TRUE);
         }
@@ -1483,6 +1547,7 @@ input(Map *map, const MapTouch *event)
                x >= 0 && y >= 0 && x < event->width && y < DASHBOARD_HEIGHT) {
         /* Pan the viewport opposite to the finger movement. */
         if (organicmaps_pan(map->engine, map->last_x - x, map->last_y - y)) {
+            map->recenter_until = 0;
             if (map->centered || map->overview) {
                 map->centered = FALSE;
                 map->overview = FALSE;
@@ -1642,6 +1707,8 @@ map_update(Map *map, const LocationInfo *info, gboolean visible, gboolean light,
             map->revision++;
         }
     }
+
+    finish_recenter(map, g_get_monotonic_time());
 
     if (map->routes_open && !map->pressed && g_get_monotonic_time() >= map->routes_at)
         refresh_routes(map);
