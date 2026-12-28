@@ -41,7 +41,6 @@
 #define SEARCH_SPACE_WIDTH 548
 #define SEARCH_BACKSPACE_X 568
 #define SEARCH_SUBMIT_X 684
-#define PIN_BUTTON_WIDTH 196
 #define OVERVIEW_SAMPLES 2048
 #define RECENTER_ZOOM 16
 #define RECENTER_TIMEOUT (3 * G_TIME_SPAN_SECOND)
@@ -78,7 +77,8 @@ enum {
     ICON_POINT,
     ICON_WAIT,
     ICON_BACKSPACE,
-    ICON_OVERVIEW
+    ICON_OVERVIEW,
+    ICON_FAVOURITE
 };
 
 typedef enum {
@@ -339,6 +339,17 @@ overview_rect(void)
 }
 
 static cairo_rectangle_int_t
+pin_button_rect(int index)
+{
+    return (cairo_rectangle_int_t) {
+        CONTROL_X + 88 * index,
+        MAP_MARGIN,
+        CONTROL_WIDTH,
+        CONTROL_HEIGHT
+    };
+}
+
+static cairo_rectangle_int_t
 coverage_rect(void)
 {
     return (cairo_rectangle_int_t) {
@@ -355,7 +366,9 @@ credit_rect(const Map *map, int width)
     int x = width - MAP_MARGIN - CREDIT_WIDTH;
     int y = MAP_MARGIN;
 
-    if ((map->mode == PIN && x < 424) || (map->mode == PREVIEW && x < 250))
+    cairo_rectangle_int_t favourite = pin_button_rect(1);
+    if ((map->mode == PIN && x < favourite.x + favourite.width + ROW_GAP) ||
+        (map->mode == PREVIEW && x < 250))
         y = 100;
 
     return (cairo_rectangle_int_t) {
@@ -1368,13 +1381,13 @@ tap(Map *map, int x, int y, int width)
         return;
     }
 
-    if (map->mode == PIN && y >= 20 && y < 88) {
-        if (x >= 20 && x < 20 + PIN_BUTTON_WIDTH) {
+    if (map->mode == PIN) {
+        if (contains(pin_button_rect(0), x, y)) {
             save_place(map, BOOKMARKS);
             return;
         }
 
-        if (x >= 228 && x < 228 + PIN_BUTTON_WIDTH) {
+        if (contains(pin_button_rect(1), x, y)) {
             save_place(map, FAVOURITES);
             return;
         }
@@ -1480,7 +1493,8 @@ pan_start(const Map *map, int x, int y, int width)
         if (map->coverage[0] &&
             contains(coverage_rect(), x, y))
             return FALSE;
-    } else if (map->mode == PIN && y < 100 && x < 424) {
+    } else if (map->mode == PIN &&
+               (contains(pin_button_rect(0), x, y) || contains(pin_button_rect(1), x, y))) {
         return FALSE;
     } else if (map->mode == PREVIEW && y < 100 && x < 250) {
         return FALSE;
@@ -1850,6 +1864,13 @@ map_symbol(cairo_t *cr, int x, int y, int icon, unsigned bg, unsigned fg)
         cairo_line_to(cr, 0, 8);
         cairo_line_to(cr, -12, 16);
         cairo_close_path(cr);
+    } else if (icon == ICON_FAVOURITE) {
+        cairo_move_to(cr, 0, 15);
+        cairo_curve_to(cr, -4, 11, -17, 2, -17, -6);
+        cairo_curve_to(cr, -17, -15, -6, -19, 0, -10);
+        cairo_curve_to(cr, 6, -19, 17, -15, 17, -6);
+        cairo_curve_to(cr, 17, 2, 4, 11, 0, 15);
+        cairo_close_path(cr);
     } else if (icon == ICON_SETTINGS) {
         for (int i = -1; i <= 1; i++) {
             int cx = i ? -6 : 7;
@@ -1957,8 +1978,15 @@ draw_sheet(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg,
     } else {
         for (int i = 0; i < OPTIONS; i++) {
             int x = left + i * SHEET_TAB_WIDTH;
-            rounded_rect(cr, x, 32, SHEET_TAB_WIDTH - 8, 68, 24, map->tab == i ? accent : bg);
-            center_text(cr, x + (SHEET_TAB_WIDTH - 8) / 2, 66, 22, map->tab == i ? card : fg, tabs[i]);
+            unsigned tab_bg = map->tab == i ? accent : bg;
+            unsigned tab_fg = map->tab == i ? card : fg;
+            int center = x + (SHEET_TAB_WIDTH - 8) / 2;
+            rounded_rect(cr, x, 32, SHEET_TAB_WIDTH - 8, 68, 24, tab_bg);
+            if (i == HISTORY)
+                center_text(cr, center, 66, 22, tab_fg, tabs[i]);
+            else
+                map_symbol(cr, center, 66, i == BOOKMARKS ? ICON_BOOKMARK : ICON_FAVOURITE,
+                           tab_bg, tab_fg);
         }
     }
 
@@ -2283,8 +2311,8 @@ draw_controls(cairo_t *cr, const Map *map, int width, unsigned card, unsigned bg
         }
     } else {
         if (map->mode == PIN) {
-            button(cr, 20, 20, PIN_BUTTON_WIDTH, "Bookmark", card, fg);
-            button(cr, 228, 20, PIN_BUTTON_WIDTH, "Favourite", card, fg);
+            symbol_button(cr, pin_button_rect(0), ICON_BOOKMARK, card, fg);
+            symbol_button(cr, pin_button_rect(1), ICON_FAVOURITE, card, fg);
         }
 
         draw_panel(cr, map, width, card, bg, fg, dim, accent);
